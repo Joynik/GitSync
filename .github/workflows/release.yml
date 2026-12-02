@@ -135,3 +135,75 @@ jobs:
 
           gh release create "$RELEASE_TAG" "${archives[@]}" \
             --verify-tag --title "GitSync $RELEASE_TAG" --notes-file "$notes"
+
+  homebrew:
+    name: Update Homebrew formula
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: gitsync-homebrew-tap
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Joynik/homebrew-tap
+          ref: main
+          ssh-key: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
+
+      - name: Update and push the GitSync formula
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          TAP_SSH_KEY: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
+        run: |
+          if [[ -z "$TAP_SSH_KEY" ]]; then
+            echo 'Set HOMEBREW_TAP_SSH_KEY to a deploy key with write access to Joynik/homebrew-tap.' >&2
+            exit 1
+          fi
+
+          release="$RUNNER_TEMP/gitsync-release.json"
+          gh api "repos/$GH_REPO/releases/latest" > "$release"
+          if [[ "$(jq -er '.tag_name' "$release")" != "$RELEASE_TAG" ]]; then
+            echo "Skipping $RELEASE_TAG because it is no longer the latest release."
+            exit 0
+          fi
+
+          ruby -rjson - "$release" Formula/gitsync.rb <<'RUBY'
+          release_file, formula_file = ARGV
+          release = JSON.parse(File.read(release_file))
+          version = release.fetch("tag_name")
+          abort "Invalid release tag: #{version}" unless version.match?(/\A\d+\.\d+\.\d+\z/)
+
+          formula = File.read(formula_file)
+          abort "Version line missing from #{formula_file}" unless
+            formula.sub!(/^  version "\d+\.\d+\.\d+"$/, %(  version "#{version}"))
+
+          %w[aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu].each do |target|
+            name = "gitsync-#{version}-#{target}.tar.gz"
+            asset = release.fetch("assets").find { |entry| entry["name"] == name && entry["state"] == "uploaded" }
+            checksum = asset && asset.fetch("digest", "").to_s[/\Asha256:([0-9a-f]{64})\z/, 1]
+            abort "Missing SHA-256 digest for #{name}" unless checksum
+
+            asset_checksum = /(-#{Regexp.escape(target)}\.tar\.gz"\n[ \t]+sha256 ")[0-9a-f]{64}"/
+            abort "Expected one checksum for #{target} in #{formula_file}" unless
+              formula.scan(asset_checksum).length == 1
+
+            formula.sub!(asset_checksum) { "#{$1}#{checksum}\"" }
+          end
+
+          File.write(formula_file, formula)
+          RUBY
+
+          ruby -c Formula/gitsync.rb
+          git add Formula/gitsync.rb
+          git diff --cached --check
+          if git diff --cached --quiet; then
+            echo 'The tap already contains this release.'
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "chore(gitsync): update to $RELEASE_TAG"
+          git pull --rebase origin main
+          git push origin HEAD:main
