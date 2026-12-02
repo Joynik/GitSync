@@ -12,7 +12,15 @@ for file changes and sync automatically.
 - Clone a missing repository and optionally use a fallback branch after a conflict.
 - Preview watch events in dry-run mode.
 
-## Build from source
+## Installation
+
+Install GitSync with Homebrew:
+
+```sh
+brew install joynik/tap/gitsync
+```
+
+### Build from source
 
 From the project root, with Rust, Cargo, and Mise available:
 
