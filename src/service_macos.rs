@@ -4,21 +4,38 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub fn launch(snapshot: &Path, log: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let home = gitsync::config::default_config_path()?;
-    let home = home
+pub fn application_directory() -> Result<PathBuf> {
+    let config = gitsync::config::default_config_path()?;
+    let home = config
         .ancestors()
         .nth(3)
         .expect("default config has a home directory");
-    let bundle: PathBuf = home.join("Library/Application Support/GitSync/GitSync.app");
+    Ok(home.join("Library/Application Support/GitSync"))
+}
+
+pub fn homebrew() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let formula = executable.ancestors().nth(3)?;
+    let cellar = formula.parent()?;
+    if formula.file_name()? != "gitsync" || cellar.file_name()? != "Cellar" {
+        return None;
+    }
+    let brew = cellar.parent()?.join("bin/brew");
+    brew.is_file().then_some(brew)
+}
+
+pub fn launch(snapshot: &Path, log: &Path, brew: Option<&Path>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let bundle = application_directory()?.join("GitSync.app");
     let contents = bundle.join("Contents");
     let executable = contents.join("MacOS/GitSyncMenu");
     let binary = include_bytes!(concat!(env!("OUT_DIR"), "/GitSyncMenu"));
     let plist = include_bytes!("../macos/Info.plist");
+    let icon = include_bytes!("../assets/git-icon-64.png");
     let mut digest = DefaultHasher::new();
     binary.hash(&mut digest);
     plist.hash(&mut digest);
+    icon.hash(&mut digest);
     let fingerprint = format!("{:016x}", digest.finish());
     let marker = contents.join("Resources/Build");
     if !executable.is_file() || fs::read_to_string(&marker).ok().as_deref() != Some(&fingerprint) {
@@ -30,6 +47,7 @@ pub fn launch(snapshot: &Path, log: &Path) -> Result<()> {
         file.persist(&executable)?;
         fs::write(contents.join("Info.plist"), plist)?;
         fs::create_dir_all(marker.parent().unwrap())?;
+        fs::write(contents.join("Resources/GitSync.png"), icon)?;
         fs::write(&marker, &fingerprint)?;
         let signed = Command::new("/usr/bin/codesign")
             .args(["--force", "--sign", "-"])
@@ -46,7 +64,7 @@ pub fn launch(snapshot: &Path, log: &Path) -> Result<()> {
         .arg("--args")
         .arg(snapshot)
         .arg(log)
-        .arg(std::process::id().to_string())
+        .arg(brew.unwrap_or_else(|| Path::new("")))
         .status()?;
     if !launched.success() {
         bail!("The macOS graphical session could not open the GitSync menu app");

@@ -395,11 +395,12 @@ debounce = 0.5
 min_interval = 1.0
 initial_sync = true
 
-# Uncomment and edit these examples to configure your repositories.
+# For GitHub, HTTPS is recommended. Run gh auth login and gh auth setup-git
+# as the user who runs GitSync. Uncomment and edit the example below.
 # [[repositories]]
 # name = "notes"
 # path = "~/notes"
-# uri = "git@github.com:your-account/notes.git"
+# uri = "https://github.com/your-account/notes.git"
 # create = false
 # sync_new_files = true
 # remote = "origin"

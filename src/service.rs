@@ -5,7 +5,7 @@ use super::{
 use anyhow::Result;
 use gitsync::{provision, ConfigLoader, SyncError, WatchConfig, WatchManager};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -26,6 +26,10 @@ struct RepositoryStatus {
     name: String,
     message: Option<String>,
     notify: bool,
+    #[serde(skip)]
+    action: String,
+    #[serde(skip)]
+    since: jiff::Timestamp,
 }
 
 impl Journal {
@@ -35,27 +39,15 @@ impl Journal {
 
     fn update(&self, key: &Path, name: &str, message: Option<&str>, action: &str, notify: bool) {
         let mut messages = self.messages.lock().expect("journal lock");
-        if messages
-            .get(key)
-            .is_some_and(|previous| previous.message.as_deref() == message && previous.name == name)
-        {
+        if messages.get(key).is_some_and(|previous| {
+            previous.message.as_deref() == message
+                && previous.name == name
+                && previous.action == action
+                && previous.notify == notify
+        }) {
             return;
         }
         if let Some(message) = message {
-            let result = (|| -> std::io::Result<()> {
-                let mut file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&self.path)?;
-                writeln!(
-                    file,
-                    "{} {name:?} ({key:?}): {message}\n  {action}",
-                    jiff::Timestamp::now()
-                )
-            })();
-            if let Err(error) = result {
-                error!(%error, path = %self.path.display(), "Could not write the error log");
-            }
             error!(repository = name, %message, "{action}");
         }
         messages.insert(
@@ -64,17 +56,43 @@ impl Journal {
                 name: name.into(),
                 message: message.map(str::to_owned),
                 notify,
+                action: action.into(),
+                since: jiff::Timestamp::now(),
             },
         );
         self.publish(&messages);
     }
 
-    fn publish(&self, _messages: &BTreeMap<PathBuf, RepositoryStatus>) {
+    fn publish(&self, messages: &BTreeMap<PathBuf, RepositoryStatus>) {
+        let result = (|| -> Result<()> {
+            let mut file = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
+            for (path, status) in messages {
+                if let Some(message) = &status.message {
+                    writeln!(
+                        file,
+                        "{} {:?} ({path:?}): {message}\n  {}",
+                        status.since, status.name, status.action,
+                    )?;
+                }
+            }
+            file.persist(&self.path)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            error!(%error, path = %self.path.display(), "Could not update the error log");
+        }
+
         #[cfg(target_os = "macos")]
         if let Some(snapshot) = &self.snapshot {
             let result = (|| -> Result<()> {
                 let mut file = tempfile::NamedTempFile::new_in(snapshot.parent().unwrap())?;
-                serde_json::to_writer(&mut file, _messages)?;
+                serde_json::to_writer(
+                    &mut file,
+                    &serde_json::json!({
+                        "pid": std::process::id(),
+                        "repositories": messages,
+                    }),
+                )?;
                 file.persist(snapshot)?;
                 Ok(())
             })();
@@ -91,9 +109,9 @@ impl Journal {
         }
     }
 
-    fn retain_config(&self, config_path: &Path) {
+    fn retain_config(&self, config_path: &Path, paths: &[PathBuf]) {
         let mut messages = self.messages.lock().expect("journal lock");
-        messages.retain(|key, _| key == config_path);
+        messages.retain(|key, _| key == config_path || paths.contains(key));
         self.publish(&messages);
     }
 
@@ -145,26 +163,40 @@ pub async fn run(cli: &Cli, config_path: PathBuf) -> Result<()> {
         "errors.log"
     });
     #[cfg(target_os = "macos")]
-    let menu_dir = if !cli.dry_run && std::env::var_os("GIT_SYNC_NO_MENU").is_none() {
+    let menu_enabled = !cli.dry_run && std::env::var_os("GIT_SYNC_NO_MENU").is_none();
+    #[cfg(target_os = "macos")]
+    let brew = if menu_enabled {
+        super::service_macos::homebrew()
+    } else {
+        None
+    };
+    #[cfg(target_os = "macos")]
+    let menu_dir = if menu_enabled && brew.is_none() {
         tempfile::tempdir().ok()
     } else {
         None
     };
     #[cfg(target_os = "macos")]
-    let snapshot = menu_dir.as_ref().map(|dir| dir.path().join("status.json"));
+    let snapshot = if brew.is_some() {
+        super::service_macos::application_directory()
+            .and_then(|dir| {
+                fs::create_dir_all(&dir)?;
+                Ok(dir.join("HomebrewStatus.json"))
+            })
+            .ok()
+    } else {
+        menu_dir.as_ref().map(|dir| dir.path().join("status.json"))
+    };
     let journal = Journal {
         path: log,
         messages: Arc::default(),
         #[cfg(target_os = "macos")]
         snapshot,
     };
+    journal.publish(&BTreeMap::new());
     #[cfg(target_os = "macos")]
     if let Some(snapshot) = &journal.snapshot {
-        let _ = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&journal.path);
-        if let Err(error) = super::service_macos::launch(snapshot, &journal.path) {
+        if let Err(error) = super::service_macos::launch(snapshot, &journal.path, brew.as_deref()) {
             error!(%error, "Could not launch the GitSync menu");
         }
     }
@@ -221,7 +253,8 @@ pub async fn run(cli: &Cli, config_path: PathBuf) -> Result<()> {
                 while workers.join_next().await.is_some() {}
                 let (next_stop, receiver) = watch::channel(false);
                 stop = next_stop;
-                journal.retain_config(&config_path);
+                let paths = configured_repositories_for_command(&loader.load()?, &cli.command);
+                journal.retain_config(&config_path, &paths);
                 #[cfg(feature = "tray")]
                 let controls = start_workers(cli, &loader, &journal, receiver, &mut workers)?;
                 #[cfg(feature = "tray")]

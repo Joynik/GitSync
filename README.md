@@ -62,7 +62,7 @@ sync_new_files = true
 [[repositories]]
 name = "notes"
 path = "~/notes"
-uri = "git@github.com:your-account/notes.git"
+uri = "https://github.com/your-account/notes.git"
 create = false
 watch = true
 ```
@@ -76,17 +76,27 @@ into an empty folder when the remote has history. If the remote is empty, the se
 the local folder and publish its files. If both sides already have files and the folder is not
 connected, the service asks you to decide how to combine them.
 
-Set `create = true` to allow GitSync to create a missing GitHub repository as private. Sign in with
-`gh auth login` as the service user. Git still needs working SSH or HTTPS credentials. The service
-reuses an existing repository even when `create = true`.
+Use HTTPS for GitHub repositories. Run the following commands once as the user who runs GitSync.
+
+```sh
+gh auth login --hostname github.com --git-protocol https
+gh auth setup-git --hostname github.com
+```
+
+Set `create = true` to allow GitSync to create a missing GitHub repository as private. The service
+reuses an existing repository even when `create = true`. GitSync also supports configured SSH URLs.
 
 GitSync commits new files and deletions. Add local-only files to `.gitignore`. If Git cannot merge
 changes, GitSync leaves the merge in progress and records the affected files and resolution commands
-in `errors.log` next to the TOML. Finish the merge and the service resumes synchronization.
+in `errors.log` next to the TOML. Finish the merge and the service resumes synchronization. The
+error log shows current errors and clears each entry once GitSync confirms recovery.
 
 On macOS, the service opens a GitSync icon in the menu bar. Allow notifications for conflict alerts.
 Click the notification or **Open Error Log** in the menu to see what to do. Set `GIT_SYNC_NO_MENU=1`
 in the service environment if you run without a graphical session.
+
+If you installed GitSync with Homebrew, the macOS menu can start, restart, or stop the service. The
+menu stays available when you stop the service.
 
 ## Development
 

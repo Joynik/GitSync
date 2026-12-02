@@ -96,7 +96,10 @@ fn service_reloads_prepares_and_resumes_after_a_merge_conflict() -> Result<()> {
     fs::create_dir(&second)?;
     fs::create_dir(&blocked)?;
     fs::write(blocked.join("keep.txt"), "do not touch")?;
-    let second_config = root.path().join("second.toml");
+    let second_config_dir = root.path().join("second-config");
+    fs::create_dir(&second_config_dir)?;
+    let second_config = second_config_dir.join("config.toml");
+    let second_log = second_config_dir.join("errors.log");
     fs::write(&second_config, format!("[[repositories]]\nname = \"BM\"\npath = {:?}\nuri = {:?}\ncreate = true\n[[repositories]]\npath = {:?}\nuri = {:?}\n", second, remote, blocked, remote))?;
     let second_service = Service(
         Command::new(env!("CARGO_BIN_EXE_gitsync"))
@@ -116,7 +119,8 @@ fn service_reloads_prepares_and_resumes_after_a_merge_conflict() -> Result<()> {
         fs::read_to_string(second.join("shared.txt")).is_ok_and(|text| text == "initial text\n")
     });
     wait_for("populated directory is rejected", || {
-        fs::read_to_string(&log).is_ok_and(|text| text.contains("Local folder contains files"))
+        fs::read_to_string(&second_log)
+            .is_ok_and(|text| text.contains("Local folder contains files"))
     });
     assert_eq!(
         fs::read_to_string(blocked.join("keep.txt"))?,
@@ -140,7 +144,7 @@ fn service_reloads_prepares_and_resumes_after_a_merge_conflict() -> Result<()> {
         .status()?
         .success());
     wait_for("conflict instructions name the folder and file", || {
-        fs::read_to_string(&log).is_ok_and(|text| {
+        fs::read_to_string(&second_log).is_ok_and(|text| {
             text.contains("\"BM\"")
                 && text.contains("shared.txt")
                 && text.contains("git checkout --theirs")
@@ -158,6 +162,12 @@ fn service_reloads_prepares_and_resumes_after_a_merge_conflict() -> Result<()> {
             fs::read_to_string(path.join("shared.txt")).is_ok_and(|text| text == "Resolved\n")
         })
     });
+    wait_for("only the other folder's active error remains", || {
+        fs::read_to_string(&second_log).is_ok_and(|text| {
+            text.contains("Local folder contains files") && !text.contains("git checkout --theirs")
+        })
+    });
+    assert!(fs::read_to_string(&log)?.is_empty());
     fs::remove_file(first.join("shared.txt"))?;
     wait_for("deletion reaches the other computer", || {
         !second.join("shared.txt").exists()

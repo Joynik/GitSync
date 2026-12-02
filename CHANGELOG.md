@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.12.0 — 2026-12-02
+
+### Added
+
+- Start, restart, or stop the Homebrew service from the macOS menu.
+
+### Changed
+
+- Recommend GitHub HTTPS with GitHub CLI credentials in the sample configuration.
+- Keep only active errors in the error log.
+
+### Fixed
+
+- Use the same bundled Git icon for the Linux and macOS menus.
+- Explain SSH, HTTPS, and network failures when checking remote repositories.
+
 ## 0.11.0 — 2026-12-02
 
 ### Added

@@ -8,23 +8,53 @@ struct RepositoryStatus: Decodable {
     let notify: Bool
 }
 
+struct ServiceSnapshot: Decodable {
+    let pid: Int32
+    let repositories: [String: RepositoryStatus]
+}
+
+private enum ServiceAction: Int, CaseIterable {
+    case start, restart, stop
+
+    var command: String { String(describing: self) }
+    var title: String { "\(command.capitalized) Service" }
+}
+
 final class Menu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     private let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let center = UNUserNotificationCenter.current()
     private let snapshot: URL
     private let log: URL
-    private let service: Int32
+    private let brew: URL?
+    private var serviceCommandRunning = false
+    private lazy var icon: NSImage? = {
+        guard let url = Bundle.main.url(forResource: "GitSync", withExtension: "png"),
+              let image = NSImage(contentsOf: url) else { return nil }
+        image.size = NSSize(width: 18, height: 18)
+        image.accessibilityDescription = "GitSync"
+        return image
+    }()
     private var previous: [String: String] = [:]
     private var timer: Timer?
     private var notificationsAllowed = false
 
-    init(snapshot: URL, log: URL, service: Int32) {
+    init(snapshot: URL, log: URL, brew: URL?) {
         self.snapshot = snapshot
         self.log = log
-        self.service = service
+        self.brew = brew
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if brew != nil, let identifier = Bundle.main.bundleIdentifier {
+            let current = ProcessInfo.processInfo.processIdentifier
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
+                where app.processIdentifier != current && app.bundleURL == Bundle.main.bundleURL
+            {
+                app.terminate()
+            }
+        }
+        status.button?.image = icon
+        status.button?.title = icon == nil ? "GitSync" : ""
         center.delegate = self
         center.requestAuthorization(options: [.alert, .sound]) { [weak self] allowed, _ in
             DispatchQueue.main.async {
@@ -39,25 +69,22 @@ final class Menu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDeleg
     }
 
     private func update() {
-        if kill(service, 0) != 0 && errno == ESRCH {
+        let state = try? JSONDecoder().decode(ServiceSnapshot.self, from: Data(contentsOf: snapshot))
+        let running = state.map { $0.pid > 0 && (kill($0.pid, 0) == 0 || errno == EPERM) } ?? false
+        if !running && brew == nil {
             NSApp.terminate(nil)
             return
         }
-        let repositories = (try? JSONDecoder().decode(
-            [String: RepositoryStatus].self, from: Data(contentsOf: snapshot)
-        )) ?? [:]
+        let repositories = running ? (state?.repositories ?? [:]) : [:]
         let menu = NSMenu()
-        let hasErrors = repositories.values.contains { $0.message != nil }
-        let icon = hasErrors ? "exclamationmark.circle" : "arrow.triangle.2.circlepath"
-        status.button?.image = NSImage(systemSymbolName: icon, accessibilityDescription: "GitSync")
-        status.button?.toolTip = "GitSync"
-        if repositories.isEmpty {
-            menu.addItem(withTitle: "Waiting for repositories", action: nil, keyEquivalent: "")
-        }
+        menu.autoenablesItems = false
+        status.button?.toolTip = running ? "GitSync is running" : "GitSync is stopped"
+        let summary = running ? (repositories.isEmpty ? "Waiting for repositories" : "Service is running") : "Service is stopped"
+        menu.addItem(withTitle: summary, action: nil, keyEquivalent: "").isEnabled = false
         var current: [String: String] = [:]
         for (key, repo) in repositories.sorted(by: { $0.value.name < $1.value.name }) {
             let message = repo.message ?? "No issues"
-            menu.addItem(withTitle: "\(repo.name) · \(message)", action: nil, keyEquivalent: "")
+            menu.addItem(withTitle: "\(repo.name) · \(message)", action: nil, keyEquivalent: "").isEnabled = false
             if notificationsAllowed, repo.notify, let problem = repo.message {
                 current[key] = problem
                 if previous[key] == nil {
@@ -70,9 +97,54 @@ final class Menu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDeleg
         }
         previous = current
         menu.addItem(.separator())
+        if brew != nil {
+            for action in ServiceAction.allCases {
+                let item = menu.addItem(withTitle: action.title, action: #selector(controlService), keyEquivalent: "")
+                item.tag = action.rawValue
+                item.target = self
+                item.isEnabled = !serviceCommandRunning && (action == .start ? !running : running)
+            }
+            menu.addItem(.separator())
+        }
         let open = menu.addItem(withTitle: "Open Error Log", action: #selector(openLog), keyEquivalent: "")
         open.target = self
         status.menu = menu
+    }
+
+    @objc private func controlService(_ item: NSMenuItem) {
+        guard let brew, let action = ServiceAction(rawValue: item.tag), !serviceCommandRunning else { return }
+        serviceCommandRunning = true
+        update()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let process = Process()
+            process.executableURL = brew
+            process.arguments = ["services", action.command, "gitsync"]
+            let output = Pipe()
+            process.standardOutput = output
+            process.standardError = output
+            var failure: String?
+            do {
+                try process.run()
+                let data = output.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                if process.terminationStatus != 0 {
+                    failure = String(decoding: data, as: UTF8.self)
+                }
+            } catch {
+                failure = error.localizedDescription
+            }
+            let message = failure
+            DispatchQueue.main.async {
+                self.serviceCommandRunning = false
+                self.update()
+                if let message {
+                    let alert = NSAlert()
+                    alert.messageText = "Could not \(action.command) GitSync"
+                    alert.informativeText = message
+                    alert.runModal()
+                }
+            }
+        }
     }
 
     @objc private func openLog() {
@@ -95,12 +167,13 @@ final class Menu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDeleg
 }
 
 let arguments = CommandLine.arguments
-if arguments.count == 4, let pid = Int32(arguments[3]), pid > 0 {
+if arguments.count == 3 || arguments.count == 4 {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     let delegate = Menu(
         snapshot: URL(fileURLWithPath: arguments[1]),
-        log: URL(fileURLWithPath: arguments[2]), service: pid
+        log: URL(fileURLWithPath: arguments[2]),
+        brew: arguments.count == 4 && !arguments[3].isEmpty ? URL(fileURLWithPath: arguments[3]) : nil
     )
     app.delegate = delegate
     withExtendedLifetime(delegate) { app.run() }

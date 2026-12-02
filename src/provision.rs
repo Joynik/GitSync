@@ -23,13 +23,15 @@ pub fn prepare(path: &Path, uri: &str, create: bool) -> Result<()> {
     let mut refs = git(Path::new("."))
         .args(["ls-remote", "--heads", "--", uri])
         .output()?;
-    if !refs.status.success() && create {
-        create_private_repository(uri)?;
+    if !refs.status.success() && create && create_private_repository_if_missing(uri)? {
         refs = git(Path::new("."))
             .args(["ls-remote", "--heads", "--", uri])
             .output()?;
     }
-    let refs = output_text(refs).context("Cannot read the remote repository")?;
+    if !refs.status.success() {
+        bail!("{}", remote_failure(&String::from_utf8_lossy(&refs.stderr)));
+    }
+    let refs = String::from_utf8_lossy(&refs.stdout);
     let remote_main = refs.lines().any(|line| line.ends_with("\trefs/heads/main"));
     if !remote_main && !refs.is_empty() {
         bail!("The remote has branches but no main. Configure main on the remote first");
@@ -139,7 +141,7 @@ fn github_slug(uri: &str) -> Option<&str> {
         .then_some(slug)
 }
 
-fn create_private_repository(uri: &str) -> Result<()> {
+fn create_private_repository_if_missing(uri: &str) -> Result<bool> {
     let slug =
         github_slug(uri).context("create = true requires a github.com repository address")?;
     let lookup = Command::new("gh")
@@ -147,14 +149,14 @@ fn create_private_repository(uri: &str) -> Result<()> {
         .output()
         .context("Install GitHub CLI and run gh auth login as the service user")?;
     if lookup.status.success() {
-        bail!("The GitHub repository exists but Git cannot reach it. Check your SSH or HTTPS Git credentials");
+        return Ok(false);
     }
     if !String::from_utf8_lossy(&lookup.stderr).contains("(HTTP 404)") {
         bail!("GitHub could not check the repository. Verify connectivity and run gh auth status");
     }
     checked(Command::new("gh").args(["repo", "create", slug, "--private"]))
         .context("GitHub could not create the private repository. Check account permissions and gh auth status")?;
-    Ok(())
+    Ok(true)
 }
 
 fn git(path: &Path) -> Command {
@@ -167,10 +169,53 @@ fn checked(command: &mut Command) -> Result<String> {
     output_text(command.output()?)
 }
 
+fn remote_failure(stderr: &str) -> &'static str {
+    let stderr = stderr.to_ascii_lowercase();
+    // Classify Git stderr without copying credentials or URLs to the journal.
+    if stderr.contains("permission denied (publickey") {
+        "SSH authentication failed (public key rejected). Run ssh -T git@github.com or configure GitHub HTTPS credentials"
+    } else if stderr.contains("host key verification failed") {
+        "SSH host verification failed. Check the host fingerprint and your SSH known_hosts file"
+    } else if stderr.contains("authentication failed")
+        || stderr.contains("could not read username")
+        || stderr.contains("could not read password")
+    {
+        "HTTPS authentication failed. Check gh auth status and run gh auth setup-git for GitHub"
+    } else if stderr.contains("repository not found")
+        || stderr.contains("does not appear to be a git repository")
+    {
+        "Remote repository was not found or is inaccessible. Check the TOML address and repository permissions"
+    } else if stderr.contains("could not resolve")
+        || stderr.contains("timed out")
+        || stderr.contains("failed to connect")
+        || stderr.contains("connection refused")
+    {
+        "Cannot reach the remote repository. Check the network connection; GitSync will retry"
+    } else {
+        "Cannot read the remote repository. Run git ls-remote origin in the local checkout to see the Git error"
+    }
+}
+
 fn output_text(output: Output) -> Result<String> {
     if !output.status.success() {
         // Git and gh can echo credentials embedded in an address.
         bail!("Command failed ({})", output.status);
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remote_failure;
+
+    #[test]
+    fn remote_diagnostics_explain_authentication_without_echoing_credentials() {
+        let ssh = remote_failure("git@github.com: Permission denied (publickey).");
+        assert!(ssh.starts_with("SSH authentication failed"));
+        let https = remote_failure(
+            "fatal: Authentication failed for 'https://user:hunter2@github.com/example/repo.git'",
+        );
+        assert!(https.starts_with("HTTPS authentication failed"));
+        assert!(!https.contains("hunter2"));
+    }
 }
