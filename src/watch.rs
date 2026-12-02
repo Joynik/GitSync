@@ -198,7 +198,11 @@ impl Default for WatchConfig {
 }
 
 /// Manages file system watching and automatic synchronization
+type SyncObserver = dyn Fn(&Result<()>) + Send + Sync;
+
 pub struct WatchManager {
+    service_observer: Option<Box<SyncObserver>>,
+    managed_uri: Option<String>,
     repo_path: String,
     sync_config: SyncConfig,
     watch_config: WatchConfig,
@@ -363,6 +367,8 @@ impl WatchManager {
         let (sync_state_change_tx, _) = tokio_watch::channel(0);
 
         Self {
+            service_observer: None,
+            managed_uri: None,
             repo_path: expanded,
             sync_config,
             watch_config,
@@ -419,8 +425,26 @@ impl WatchManager {
         }
     }
 
+    pub fn with_service_observer(
+        mut self,
+        managed_uri: Option<String>,
+        observer: impl Fn(&Result<()>) + Send + Sync + 'static,
+    ) -> Self {
+        self.managed_uri = managed_uri;
+        self.service_observer = Some(Box::new(observer));
+        self
+    }
+
     /// Start watching for changes
     pub async fn watch(&self) -> Result<()> {
+        self.watch_until(None).await
+    }
+
+    /// Stop after the current sync completes when the stop signal changes.
+    pub async fn watch_until(
+        &self,
+        stop: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<()> {
         info!("Starting watch mode for: {}", self.repo_path);
         #[cfg(feature = "tray")]
         {
@@ -446,7 +470,7 @@ impl WatchManager {
         );
 
         // Process events
-        self.process_events(rx).await
+        self.process_events(rx, stop).await
     }
 
     /// Setup the file system watcher
@@ -514,7 +538,11 @@ impl WatchManager {
     }
 
     /// Process file system events
-    async fn process_events(&self, mut rx: mpsc::Receiver<Event>) -> Result<()> {
+    async fn process_events(
+        &self,
+        mut rx: mpsc::Receiver<Event>,
+        mut stop: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<()> {
         let mut sync_state = SyncScheduler::new(
             self.watch_config.debounce_ms,
             self.watch_config.min_interval_ms,
@@ -572,6 +600,7 @@ impl WatchManager {
             &mut interval,
             &mut periodic_interval,
             false,
+            &mut stop,
         )
         .await
     }
@@ -584,10 +613,17 @@ impl WatchManager {
         interval: &mut time::Interval,
         periodic_interval: &mut Option<time::Interval>,
         paused: bool,
+        stop: &mut Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<()> {
         loop {
             tokio::select! {
                 biased;
+                _ = async {
+                    match stop {
+                        Some(stop) => { let _ = stop.wait_for(|stop| *stop).await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => return Ok(()),
                 _ = interval.tick() => {
                     #[cfg(feature = "tray")]
                     if self.shutdown_requested.load(Ordering::Acquire) {
@@ -763,16 +799,16 @@ impl WatchManager {
                             sync_state.request_sync_now();
                             self.reconcile_tray_state_from_global(&mut tray_state, &mut tray_handle).await;
                         }
-                        TrayCommand::SyncRepository(path) if path == PathBuf::from(&self.repo_path) => {
+                        TrayCommand::SyncRepository(path) if path == Path::new(&self.repo_path) => {
                             if !tray_state.paused {
                                 self.do_sync_with_optional_tray_update(sync_state, &mut tray_state, &mut tray_handle).await;
                             }
                         }
-                        TrayCommand::SuspendRepository(path) if path == PathBuf::from(&self.repo_path) => {
+                        TrayCommand::SuspendRepository(path) if path == Path::new(&self.repo_path) => {
                             self.set_sync_suspended(true);
                             self.reconcile_tray_state_from_global(&mut tray_state, &mut tray_handle).await;
                         }
-                        TrayCommand::ResumeRepository(path) if path == PathBuf::from(&self.repo_path) => {
+                        TrayCommand::ResumeRepository(path) if path == Path::new(&self.repo_path) => {
                             self.set_sync_suspended(false);
                             sync_state.request_sync_now();
                             self.reconcile_tray_state_from_global(&mut tray_state, &mut tray_handle).await;
@@ -1213,6 +1249,9 @@ impl WatchManager {
     }
 
     fn log_sync_error(&self, e: &SyncError) {
+        if self.service_observer.is_some() {
+            return;
+        }
         match e {
             SyncError::DetachedHead => {
                 error!("Sync failed: detached HEAD. Repository must be on a branch; will retry.")
@@ -1270,6 +1309,7 @@ impl WatchManager {
             // Perform sync in blocking task
             let repo_path = self.repo_path.clone();
             let sync_config = self.sync_config.clone();
+            let managed_uri = self.managed_uri.clone();
 
             debug!("Spawning blocking sync task");
             match tokio::task::spawn_blocking(move || {
@@ -1278,7 +1318,11 @@ impl WatchManager {
                     RepositorySynchronizer::new_with_detected_branch(&repo_path, sync_config)?;
 
                 // Perform sync
-                synchronizer.sync(false)
+                if let Some(uri) = managed_uri {
+                    synchronizer.sync_managed_main(&uri)
+                } else {
+                    synchronizer.sync(false)
+                }
             })
             .await
             {
@@ -1305,7 +1349,9 @@ impl WatchManager {
         #[cfg(feature = "tray")]
         self.notify_sync_state_changed();
 
-        if let Err(ref err) = result {
+        if let Some(observer) = &self.service_observer {
+            observer(&result);
+        } else if let Err(ref err) = result {
             error!(error = %err, "perform_sync finished with error");
         } else {
             debug!("perform_sync finished successfully");
@@ -1469,6 +1515,7 @@ impl SyncScheduler {
 
     fn retry_delay_for(&mut self, error: &SyncError) -> Duration {
         match error {
+            SyncError::MergeConflict { .. } => Self::RETRY_DELAY_STATE,
             SyncError::ManualInterventionRequired { .. } | SyncError::HookRejected { .. } => {
                 Self::RETRY_DELAY_MANUAL
             }

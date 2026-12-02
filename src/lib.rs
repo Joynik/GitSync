@@ -1,5 +1,6 @@
 pub mod config;
 pub mod error;
+pub mod provision;
 #[cfg(feature = "tray")]
 pub mod runtime_state;
 pub mod sync;

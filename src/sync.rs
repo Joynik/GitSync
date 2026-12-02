@@ -1091,6 +1091,134 @@ impl RepositorySynchronizer {
         Ok(())
     }
 
+    /// Synchronize a configured checkout without rebasing or creating fallback branches.
+    pub(crate) fn sync_managed_main(&mut self, uri: &str) -> Result<()> {
+        if self.repo.state() == git2::RepositoryState::Merge {
+            if let Some(error) = self.managed_merge_conflict()? {
+                return Err(error);
+            }
+            return Err(SyncError::ManualInterventionRequired {
+                reason:
+                    "Finish the pending merge with git commit, or cancel with git merge --abort"
+                        .into(),
+            });
+        }
+        if self.repo.state() != git2::RepositoryState::Clean || self.get_current_branch()? != "main"
+        {
+            return Err(SyncError::ManualInterventionRequired {
+                reason: "Run git status, finish any pending Git operation, and switch to main"
+                    .into(),
+            });
+        }
+
+        if self.repo.index()?.has_conflicts() {
+            return Err(SyncError::ManualInterventionRequired {
+                reason: "Run git status and resolve the unmerged files before synchronizing".into(),
+            });
+        }
+
+        crate::provision::verify_origin(&self._repo_path, uri).map_err(|_| {
+            SyncError::ManualInterventionRequired {
+                reason: "origin no longer matches the TOML address. Check git remote -v".into(),
+            }
+        })?;
+        let config = self.repo.config()?;
+        if config.get_string("branch.main.remote").as_deref().ok() != Some("origin")
+            || config.get_string("branch.main.merge").as_deref().ok() != Some("refs/heads/main")
+        {
+            return Err(SyncError::ManualInterventionRequired {
+                reason: "main no longer tracks origin/main. Check git branch -vv".into(),
+            });
+        }
+
+        let upstream_exists = match self
+            .transport
+            .fetch_branch(&self._repo_path, "origin", "main")
+        {
+            Ok(()) => true,
+            Err(SyncError::RemoteBranchNotFound { .. })
+                if self
+                    .repo
+                    .find_reference("refs/remotes/origin/main")
+                    .is_err() =>
+            {
+                false
+            }
+            Err(error) => return Err(error),
+        };
+        if upstream_exists && self.is_head_unborn()? {
+            return Err(SyncError::ManualInterventionRequired {
+                reason: "Local main has no commits but origin/main has history. Clone into an empty folder".into(),
+            });
+        }
+        if self.has_local_changes()? {
+            self.auto_commit()?;
+        }
+        if !upstream_exists {
+            if !self.is_head_unborn()? {
+                self.push_branch("main")?;
+            }
+            return Ok(());
+        }
+        match self.get_sync_state()? {
+            SyncState::Equal => Ok(()),
+            SyncState::Ahead(_) => self.push(),
+            SyncState::Behind(_) | SyncState::Diverged { .. } => {
+                let mut command = std::process::Command::new("git");
+                command.current_dir(&self._repo_path);
+                let has_identity = std::process::Command::new("git")
+                    .args(["var", "GIT_COMMITTER_IDENT"])
+                    .current_dir(&self._repo_path)
+                    .output()?
+                    .status
+                    .success();
+                if !has_identity {
+                    let (name, email) = CommandGitTransport::fallback_commit_identity();
+                    command.args([
+                        "-c",
+                        &format!("user.name={name}"),
+                        "-c",
+                        &format!("user.email={email}"),
+                    ]);
+                }
+                let output = command
+                    .args(["merge", "--ff", "--no-edit", "origin/main"])
+                    .output()?;
+                if output.status.success() {
+                    self.push()
+                } else {
+                    match self.managed_merge_conflict()? {
+                        Some(error) => Err(error),
+                        None => Err(SyncError::ManualInterventionRequired {
+                            reason: "Git could not merge origin/main. Run git status and git merge origin/main to inspect the failure".into(),
+                        }),
+                    }
+                }
+            }
+            SyncState::NoUpstream => Err(SyncError::NoRemoteConfigured {
+                branch: "main".into(),
+            }),
+        }
+    }
+
+    fn managed_merge_conflict(&self) -> Result<Option<SyncError>> {
+        let mut paths = std::collections::BTreeSet::new();
+        let mut index = self.repo.index()?;
+        index.read(true)?;
+        for conflict in index.conflicts()? {
+            let conflict = conflict?;
+            for entry in [conflict.ancestor, conflict.our, conflict.their]
+                .into_iter()
+                .flatten()
+            {
+                paths.insert(String::from_utf8_lossy(&entry.path).into_owned());
+            }
+        }
+        Ok((!paths.is_empty()).then(|| SyncError::MergeConflict {
+            paths: paths.into_iter().collect(),
+        }))
+    }
+
     /// Returns true when HEAD points at an unborn branch (no commit yet).
     fn is_head_unborn(&self) -> Result<bool> {
         match self.repo.head() {

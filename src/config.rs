@@ -87,6 +87,10 @@ pub struct RepositoryConfig {
     #[serde(default)]
     pub uri: Option<String>,
 
+    /// Allow creating a missing GitHub repository as private.
+    #[serde(default)]
+    pub create: bool,
+
     #[serde(default)]
     pub sync_new_files: Option<bool>,
 
@@ -169,10 +173,27 @@ impl ConfigLoader {
         }
     }
 
+    /// Use a validated configuration snapshot, with environment overrides.
+    pub fn from_config(mut config: Config) -> Self {
+        Self::expand_repository_paths(&mut config);
+        let loader = Self::new();
+        loader.apply_env_vars(&mut config);
+        *loader.cached_config.borrow_mut() = Some(config);
+        loader
+    }
+
     /// Set explicit config file path
     pub fn with_config_path(mut self, path: impl AsRef<Path>) -> Self {
         self.config_path = Some(path.as_ref().to_path_buf());
         self
+    }
+
+    /// Return the configured path or the default configuration path.
+    pub fn config_path(&self) -> Result<PathBuf> {
+        match &self.config_path {
+            Some(path) => Ok(path.clone()),
+            None => default_config_path(),
+        }
     }
 }
 
@@ -272,12 +293,7 @@ impl ConfigLoader {
 
     /// Load TOML configuration file
     fn load_toml_config(&self) -> Result<Option<Config>> {
-        let config_path = if let Some(path) = &self.config_path {
-            // Use explicit path
-            path.clone()
-        } else {
-            default_config_path()?
-        };
+        let config_path = self.config_path()?;
 
         if !config_path.exists() {
             debug!("Config file not found at {:?}", config_path);
@@ -289,13 +305,15 @@ impl ConfigLoader {
         let mut config: Config = toml::from_str(&contents)
             .map_err(|e| SyncError::Other(format!("Failed to parse config: {}", e)))?;
 
-        // Expand tildes in repository paths
+        Self::expand_repository_paths(&mut config);
+        Ok(Some(config))
+    }
+
+    fn expand_repository_paths(config: &mut Config) {
         for repo in &mut config.repositories {
             let expanded = shellexpand::tilde(&repo.path.to_string_lossy()).to_string();
             repo.path = PathBuf::from(expanded);
         }
-
-        Ok(Some(config))
     }
 
     /// Apply environment variables to config
@@ -377,27 +395,27 @@ debounce = 0.5
 min_interval = 1.0
 initial_sync = true
 
-# Example repository configurations
-[[repositories]]
-name = "notes"
-path = "/home/user/notes"
-uri = "git@example.com:user/notes.git"
-sync_new_files = true
-remote = "origin"
-branch = "main"
-watch = true
-interval = 30  # Override sync interval for this repo
-debounce = 1.0
-min_interval = 5.0
-initial_sync = false
-watch_paths = ["documents", "index.md"]
-conflict_branch = true  # Enable fallback branch for this repo
+# Uncomment and edit these examples to configure your repositories.
+# [[repositories]]
+# name = "notes"
+# path = "~/notes"
+# uri = "git@github.com:your-account/notes.git"
+# create = false
+# sync_new_files = true
+# remote = "origin"
+# branch = "main"
+# watch = true
+# interval = 30  # Override sync interval for this repo
+# debounce = 1.0
+# min_interval = 5.0
+# initial_sync = false
+# watch_paths = ["documents", "index.md"]
+# conflict_branch = true  # Enable fallback branch for this repo
 
-[[repositories]]
-path = "/home/user/dotfiles"
-sync_new_files = false
-watch = true
-# Uses defaults for other settings
+# [[repositories]]
+# path = "~/dotfiles"
+# sync_new_files = false
+# watch = true
 "#
     .to_string()
 }

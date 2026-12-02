@@ -23,6 +23,9 @@ pub enum SyncError {
     #[error("Manual intervention required: {reason}")]
     ManualInterventionRequired { reason: String },
 
+    #[error("Merge conflicts in: {}", .paths.join(", "))]
+    MergeConflict { paths: Vec<String> },
+
     #[error("Network error: {0}")]
     NetworkError(String),
 
@@ -61,7 +64,7 @@ impl SyncError {
             SyncError::NoRemoteConfigured { .. } => 2,
             SyncError::RemoteBranchNotFound { .. } => 2,
             SyncError::BranchNotConfigured { .. } => 1,
-            SyncError::ManualInterventionRequired { .. } => 1,
+            SyncError::ManualInterventionRequired { .. } | SyncError::MergeConflict { .. } => 1,
             SyncError::NetworkError(_) => 3,
             SyncError::AuthenticationFailed { .. } => 3,
             SyncError::GitCommandFailed { .. } => 2,

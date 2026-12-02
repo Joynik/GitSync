@@ -45,8 +45,14 @@ Pass `--watch-path` once per repository-relative path to limit what watch mode m
 
 ## Configuration
 
-Run `./target/debug/gitsync init` to create `~/.config/gitsync/config.toml`. GitSync reads this file
-by default. Use `--config <path>` to read a different file.
+Watch mode creates `~/.config/gitsync/config.toml` if it is missing. This also applies when a
+service starts GitSync with no subcommand. Use `--config <path>` to use a different file, or run
+`gitsync init` to create the default file before starting GitSync.
+
+The new file contains commented repository examples.
+
+If you start without a repository path, the service waits for entries in the file. It reloads valid
+changes automatically and adds missing default settings while preserving your values and comments.
 
 ```toml
 [defaults]
@@ -56,14 +62,31 @@ sync_new_files = true
 [[repositories]]
 name = "notes"
 path = "~/notes"
+uri = "git@github.com:your-account/notes.git"
+create = false
 watch = true
-initial_sync = false
-watch_paths = ["notes", "index.md"]
 ```
 
 With no repository path, `check` and `sync` use all configured repositories. In the same case,
 `watch` uses repositories marked with `watch = true`, or all configured repositories if none have
 that flag.
+
+For an entry with a repository URL, the service synchronizes `main` with `origin/main`. It clones
+into an empty folder when the remote has history. If the remote is empty, the service can initialize
+the local folder and publish its files. If both sides already have files and the folder is not
+connected, the service asks you to decide how to combine them.
+
+Set `create = true` to allow GitSync to create a missing GitHub repository as private. Sign in with
+`gh auth login` as the service user. Git still needs working SSH or HTTPS credentials. The service
+reuses an existing repository even when `create = true`.
+
+GitSync commits new files and deletions. Add local-only files to `.gitignore`. If Git cannot merge
+changes, GitSync leaves the merge in progress and records the affected files and resolution commands
+in `errors.log` next to the TOML. Finish the merge and the service resumes synchronization.
+
+On macOS, the service opens a GitSync icon in the menu bar. Allow notifications for conflict alerts.
+Click the notification or **Open Error Log** in the menu to see what to do. Set `GIT_SYNC_NO_MENU=1`
+in the service environment if you run without a graphical session.
 
 ## Development
 
@@ -71,8 +94,8 @@ that flag.
 mise run verify
 ```
 
-The optional `tray` Cargo feature uses the StatusNotifier protocol on Linux. The default build runs
-without a tray indicator.
+The optional `tray` Cargo feature uses the StatusNotifier protocol on Linux. Building the macOS menu
+requires the Xcode command-line tools.
 
 ## License
 

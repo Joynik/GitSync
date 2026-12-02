@@ -68,6 +68,65 @@ fn new_files_flag_should_not_require_an_explicit_boolean_value() -> Result<()> {
 
 #[cfg(unix)]
 #[test]
+fn watch_initializes_config_without_enabling_example_repositories() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let config = home.path().join(".config/gitsync/config.toml");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gitsync"))
+            .args(args)
+            .env("HOME", home.path())
+            .env_remove("GIT_SYNC_DIRECTORY")
+            .env("RUST_LOG", "error")
+            .output()
+    };
+
+    for args in [&["check"][..], &["sync"][..]] {
+        assert!(!run(args)?.status.success());
+        assert!(!config.exists());
+    }
+
+    let start = |args: &[&str], config: &std::path::Path| -> Result<()> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_gitsync"))
+            .args(args)
+            .env("HOME", home.path())
+            .env_remove("GIT_SYNC_DIRECTORY")
+            .env("GIT_SYNC_NO_MENU", "1")
+            .stdout(std::process::Stdio::null())
+            .spawn()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !config.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let running = child.try_wait()?.is_none();
+        if running {
+            child.kill()?;
+            child.wait()?;
+        }
+        assert!(running, "service must wait for TOML entries");
+        assert!(config.exists());
+        Ok(())
+    };
+    start(&["watch"], &config)?;
+    let contents = std::fs::read_to_string(&config)?;
+    assert!(toml::from_str::<gitsync::Config>(&contents)?
+        .repositories
+        .is_empty());
+
+    let existing = "# My config\n[defaults]\nremote = \"backup\" # preserve this\n";
+    std::fs::write(&config, existing)?;
+    start(&[], &config)?;
+    let updated = std::fs::read_to_string(&config)?;
+    assert!(updated.starts_with(existing));
+
+    let alternate = home.path().join("alternate/config.toml");
+    start(&["--config", alternate.to_str().unwrap()], &alternate)?;
+    assert_eq!(std::fs::read_to_string(alternate)?, contents);
+    assert_eq!(std::fs::read_to_string(&config)?, updated);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn init_and_check_use_the_same_default_config_file() -> Result<()> {
     let home = tempfile::tempdir()?;
     let config = home.path().join(".config/gitsync/config.toml");

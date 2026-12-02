@@ -1,0 +1,166 @@
+#![cfg(unix)]
+
+use anyhow::{bail, Result};
+use std::fs;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct Service(Child);
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let output = Command::new("git")
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args(args)
+        .current_dir(dir)
+        .output()?;
+    if !output.status.success() {
+        bail!("git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+fn wait_for(description: &str, predicate: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !predicate() {
+        assert!(Instant::now() < deadline, "{description}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn service_reloads_prepares_and_resumes_after_a_merge_conflict() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let remote = root.path().join("remote.git");
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    let blocked = root.path().join("blocked");
+    let config = root.path().join("config.toml");
+    let log = root.path().join("errors.log");
+    git(
+        root.path(),
+        &[
+            "init",
+            "--bare",
+            "--initial-branch=main",
+            remote.to_str().unwrap(),
+        ],
+    )?;
+    fs::create_dir(&first)?;
+    fs::write(first.join("shared.txt"), "initial text\n")?;
+    fs::write(first.join(".gitignore"), "*.secret\n")?;
+    fs::write(first.join("local.secret"), "local only\n")?;
+
+    let _first_service = Service(
+        Command::new(env!("CARGO_BIN_EXE_gitsync"))
+            .args([
+                "--config",
+                config.to_str().unwrap(),
+                "watch",
+                "--interval",
+                "1",
+            ])
+            .env_remove("GIT_SYNC_DIRECTORY")
+            .env("GIT_SYNC_NO_MENU", "1")
+            .stdout(Stdio::null())
+            .spawn()?,
+    );
+    wait_for("initial template", || config.exists());
+    fs::write(&config, "[broken")?;
+    wait_for("clear TOML error", || {
+        fs::read_to_string(&log).is_ok_and(|text| text.contains("Invalid TOML"))
+    });
+    fs::write(
+        &config,
+        format!(
+            "# custom configuration\n[defaults]\nsync_interval = 7 # keep this\n[[repositories]]\nname = \"BM\"\npath = {:?}\nuri = {:?}\n",
+            first, remote
+        ),
+    )?;
+    wait_for("first publish on main", || {
+        git(&remote, &["show", "main:shared.txt"]).is_ok_and(|text| text == "initial text\n")
+    });
+    let migrated = fs::read_to_string(&config)?;
+    assert!(migrated.contains("create = false"));
+    assert!(migrated.contains("sync_interval = 7 # keep this"));
+    assert!(migrated.contains("# custom configuration"));
+    assert!(git(&remote, &["show", "main:local.secret"]).is_err());
+
+    fs::create_dir(&second)?;
+    fs::create_dir(&blocked)?;
+    fs::write(blocked.join("keep.txt"), "do not touch")?;
+    let second_config = root.path().join("second.toml");
+    fs::write(&second_config, format!("[[repositories]]\nname = \"BM\"\npath = {:?}\nuri = {:?}\ncreate = true\n[[repositories]]\npath = {:?}\nuri = {:?}\n", second, remote, blocked, remote))?;
+    let second_service = Service(
+        Command::new(env!("CARGO_BIN_EXE_gitsync"))
+            .args([
+                "--config",
+                second_config.to_str().unwrap(),
+                "watch",
+                "--interval",
+                "1",
+            ])
+            .env_remove("GIT_SYNC_DIRECTORY")
+            .env("GIT_SYNC_NO_MENU", "1")
+            .stdout(Stdio::null())
+            .spawn()?,
+    );
+    wait_for("second checkout matches the remote", || {
+        fs::read_to_string(second.join("shared.txt")).is_ok_and(|text| text == "initial text\n")
+    });
+    wait_for("populated directory is rejected", || {
+        fs::read_to_string(&log).is_ok_and(|text| text.contains("Local folder contains files"))
+    });
+    assert_eq!(
+        fs::read_to_string(blocked.join("keep.txt"))?,
+        "do not touch"
+    );
+    assert!(!blocked.join(".git").exists());
+
+    let second_pid = second_service.0.id().to_string();
+    assert!(Command::new("kill")
+        .args(["-STOP", &second_pid])
+        .status()?
+        .success());
+    fs::write(second.join("shared.txt"), "Second version\n")?;
+    git(&second, &["commit", "-am", "Second edit"])?;
+    fs::write(first.join("shared.txt"), "First version\n")?;
+    wait_for("first version from the online computer", || {
+        git(&remote, &["show", "main:shared.txt"]).is_ok_and(|text| text == "First version\n")
+    });
+    assert!(Command::new("kill")
+        .args(["-CONT", &second_pid])
+        .status()?
+        .success());
+    wait_for("conflict instructions name the folder and file", || {
+        fs::read_to_string(&log).is_ok_and(|text| {
+            text.contains("\"BM\"")
+                && text.contains("shared.txt")
+                && text.contains("git checkout --theirs")
+        })
+    });
+    let conflicted = [&first, &second]
+        .into_iter()
+        .find(|path| path.join(".git/MERGE_HEAD").exists())
+        .expect("a pending merge");
+    fs::write(conflicted.join("shared.txt"), "Resolved\n")?;
+    git(conflicted, &["add", "--", "shared.txt"])?;
+    git(conflicted, &["commit", "--no-edit"])?;
+    wait_for("both computers receive the resolution", || {
+        [&first, &second].into_iter().all(|path| {
+            fs::read_to_string(path.join("shared.txt")).is_ok_and(|text| text == "Resolved\n")
+        })
+    });
+    fs::remove_file(first.join("shared.txt"))?;
+    wait_for("deletion reaches the other computer", || {
+        !second.join("shared.txt").exists()
+    });
+    Ok(())
+}

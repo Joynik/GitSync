@@ -66,7 +66,7 @@ impl CommandGitTransport {
         out.trim_matches('-').to_string()
     }
 
-    fn fallback_commit_identity() -> (String, String) {
+    pub(super) fn fallback_commit_identity() -> (String, String) {
         let user = std::env::var("USER")
             .ok()
             .filter(|u| !u.trim().is_empty())
@@ -162,6 +162,7 @@ impl CommandGitTransport {
 impl GitTransport for CommandGitTransport {
     fn fetch_branch(&self, repo_path: &Path, remote: &str, branch: &str) -> Result<()> {
         let output = Command::new("git")
+            .env("GIT_TERMINAL_PROMPT", "0")
             .arg("fetch")
             .arg(remote)
             .arg(branch)
@@ -184,6 +185,7 @@ impl GitTransport for CommandGitTransport {
 
     fn push_refspec(&self, repo_path: &Path, remote: &str, refspec: &str) -> Result<()> {
         let output = Command::new("git")
+            .env("GIT_TERMINAL_PROMPT", "0")
             .arg("push")
             .arg(remote)
             .arg(refspec)
@@ -206,6 +208,7 @@ impl GitTransport for CommandGitTransport {
 
     fn push_branch_upstream(&self, repo_path: &Path, remote: &str, branch: &str) -> Result<()> {
         let output = Command::new("git")
+            .env("GIT_TERMINAL_PROMPT", "0")
             .arg("push")
             .arg("-u")
             .arg(remote)

@@ -1,0 +1,471 @@
+use super::{
+    configured_repositories_for_command, resolve_repo_watch_config, resolve_watch_interval_ms, Cli,
+    Commands,
+};
+use anyhow::Result;
+use gitsync::{provision, ConfigLoader, SyncError, WatchConfig, WatchManager};
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::{sync::watch, task::JoinSet, time};
+use tracing::{error, info};
+
+#[derive(Clone)]
+struct Journal {
+    path: PathBuf,
+    messages: Arc<Mutex<BTreeMap<PathBuf, RepositoryStatus>>>,
+    #[cfg(target_os = "macos")]
+    snapshot: Option<PathBuf>,
+}
+
+#[derive(serde::Serialize)]
+struct RepositoryStatus {
+    name: String,
+    message: Option<String>,
+    notify: bool,
+}
+
+impl Journal {
+    fn report(&self, key: &Path, name: &str, message: Option<&str>, action: &str) {
+        self.update(key, name, message, action, false);
+    }
+
+    fn update(&self, key: &Path, name: &str, message: Option<&str>, action: &str, notify: bool) {
+        let mut messages = self.messages.lock().expect("journal lock");
+        if messages
+            .get(key)
+            .is_some_and(|previous| previous.message.as_deref() == message && previous.name == name)
+        {
+            return;
+        }
+        if let Some(message) = message {
+            let result = (|| -> std::io::Result<()> {
+                let mut file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)?;
+                writeln!(
+                    file,
+                    "{} {name:?} ({key:?}): {message}\n  {action}",
+                    jiff::Timestamp::now()
+                )
+            })();
+            if let Err(error) = result {
+                error!(%error, path = %self.path.display(), "Could not write the error log");
+            }
+            error!(repository = name, %message, "{action}");
+        }
+        messages.insert(
+            key.to_path_buf(),
+            RepositoryStatus {
+                name: name.into(),
+                message: message.map(str::to_owned),
+                notify,
+            },
+        );
+        self.publish(&messages);
+    }
+
+    fn publish(&self, _messages: &BTreeMap<PathBuf, RepositoryStatus>) {
+        #[cfg(target_os = "macos")]
+        if let Some(snapshot) = &self.snapshot {
+            let result = (|| -> Result<()> {
+                let mut file = tempfile::NamedTempFile::new_in(snapshot.parent().unwrap())?;
+                serde_json::to_writer(&mut file, _messages)?;
+                file.persist(snapshot)?;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                error!(%error, "Could not write macOS menu status");
+            }
+        }
+    }
+
+    fn clear_configuration_problem(&self, path: &Path) {
+        let mut messages = self.messages.lock().expect("journal lock");
+        if messages.remove(path).is_some() {
+            self.publish(&messages);
+        }
+    }
+
+    fn retain_config(&self, config_path: &Path) {
+        let mut messages = self.messages.lock().expect("journal lock");
+        messages.retain(|key, _| key == config_path);
+        self.publish(&messages);
+    }
+
+    fn sync_result(&self, path: &Path, name: &str, result: &gitsync::Result<()>) {
+        let (message, action) = match result {
+            Ok(()) => return self.report(path, name, None, ""),
+            Err(SyncError::MergeConflict { paths }) => (
+                format!("Conflict in {} file(s): {}", paths.len(), paths.iter().map(|path| format!("{path:?}")).collect::<Vec<_>>().join(", ")),
+                "In this folder run git status. Edit the conflicted files or use git checkout --ours -- <file> for the local version and git checkout --theirs -- <file> for the GitHub version. Stage the result with git add -- <file>, or confirm deletion with git rm -- <file>. Run git commit to finish. To cancel the merge, run git merge --abort.",
+            ),
+            Err(SyncError::ManualInterventionRequired { reason }) => (
+                reason.clone(), "Complete the Git operation. GitSync will check again automatically.",
+            ),
+            Err(SyncError::AuthenticationFailed { .. }) => (
+                "Git authentication failed".into(),
+                "Check SSH or HTTPS credentials as the service user. For HTTPS with GitHub CLI use gh auth status and gh auth setup-git.",
+            ),
+            Err(SyncError::NetworkError(_)) => (
+                "Network unavailable".into(), "GitSync will retry automatically.",
+            ),
+            Err(SyncError::HookRejected { .. }) => (
+                "A Git hook rejected the commit".into(), "Run git status and check the repository hooks.",
+            ),
+            Err(_) => (
+                "Git could not synchronize this repository".into(),
+                "Run git status and git fetch origin in the repository to diagnose the error. GitSync will retry.",
+            ),
+        };
+        self.update(
+            path,
+            name,
+            Some(&message),
+            action,
+            matches!(
+                result,
+                Err(SyncError::MergeConflict { .. }
+                    | SyncError::AuthenticationFailed { .. }
+                    | SyncError::HookRejected { .. })
+            ),
+        );
+    }
+}
+
+pub async fn run(cli: &Cli, config_path: PathBuf) -> Result<()> {
+    let config_path = std::path::absolute(config_path)?;
+    let log = config_path.with_file_name(if config_path.ends_with("errors.log") {
+        "gitsync-errors.log"
+    } else {
+        "errors.log"
+    });
+    #[cfg(target_os = "macos")]
+    let menu_dir = if !cli.dry_run && std::env::var_os("GIT_SYNC_NO_MENU").is_none() {
+        tempfile::tempdir().ok()
+    } else {
+        None
+    };
+    #[cfg(target_os = "macos")]
+    let snapshot = menu_dir.as_ref().map(|dir| dir.path().join("status.json"));
+    let journal = Journal {
+        path: log,
+        messages: Arc::default(),
+        #[cfg(target_os = "macos")]
+        snapshot,
+    };
+    #[cfg(target_os = "macos")]
+    if let Some(snapshot) = &journal.snapshot {
+        let _ = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&journal.path);
+        if let Err(error) = super::service_macos::launch(snapshot, &journal.path) {
+            error!(%error, "Could not launch the GitSync menu");
+        }
+    }
+    let mut last_contents = None;
+    let mut workers = JoinSet::<()>::new();
+    let (mut stop, _) = watch::channel(false);
+    let mut tick = time::interval(Duration::from_secs(1));
+    #[cfg(feature = "tray")]
+    let mut tray: Option<tokio::task::JoinHandle<()>> = None;
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            Some(result) = workers.join_next(), if !workers.is_empty() => {
+                if let Err(error) = result {
+                    error!(%error, "Repository worker stopped unexpectedly");
+                    last_contents = None;
+                }
+            }
+            _ = tick.tick() => {
+                let contents = match fs::read_to_string(&config_path) {
+                    Ok(contents) => contents,
+                    Err(_) => {
+                        journal.report(&config_path, "Configuration", Some("Cannot read TOML file"), "Restore the file. GitSync is keeping the last valid configuration.");
+                        continue;
+                    }
+                };
+                if last_contents.as_ref() == Some(&contents) {
+                    journal.clear_configuration_problem(&config_path);
+                    continue;
+                }
+                let config = match toml::from_str::<gitsync::Config>(&contents) {
+                    Ok(config) => config,
+                    Err(error) => {
+                        let line = error.span().map_or(1, |span| contents.as_bytes()[..span.start.min(contents.len())].iter().filter(|byte| **byte == b'\n').count() + 1);
+                        journal.report(&config_path, "Configuration", Some(&format!("Invalid TOML near line {line}")), "Fix the file. GitSync is keeping the last valid configuration.");
+                        continue;
+                    }
+                };
+                let contents = match refresh_config(&config_path, &contents) {
+                    Ok(Some(updated)) => updated,
+                    Ok(None) => continue, // An editor saved a new version during migration.
+                    Err(error) => {
+                        error!(%error, "Could not update TOML defaults");
+                        contents
+                    }
+                };
+                let loader = ConfigLoader::from_config(config);
+                let _ = stop.send(true);
+                #[cfg(feature = "tray")]
+                if let Some(handle) = tray.take() {
+                    handle.abort();
+                    let _ = handle.await;
+                }
+                while workers.join_next().await.is_some() {}
+                let (next_stop, receiver) = watch::channel(false);
+                stop = next_stop;
+                journal.retain_config(&config_path);
+                #[cfg(feature = "tray")]
+                let controls = start_workers(cli, &loader, &journal, receiver, &mut workers)?;
+                #[cfg(feature = "tray")]
+                if !controls.is_empty() {
+                    let icon = tray_options(cli).1;
+                    tray = Some(tokio::spawn(async move {
+                        if let Err(error) = gitsync::watch::run_aggregate_tray(controls, icon).await {
+                            error!(%error, "Linux tray stopped");
+                        }
+                    }));
+                }
+                #[cfg(not(feature = "tray"))]
+                start_workers(cli, &loader, &journal, receiver, &mut workers)?;
+                last_contents = Some(contents);
+                journal.clear_configuration_problem(&config_path);
+            }
+        }
+    }
+    let _ = stop.send(true);
+    #[cfg(feature = "tray")]
+    if let Some(handle) = tray {
+        handle.abort();
+    }
+    while workers.join_next().await.is_some() {}
+    Ok(())
+}
+
+fn refresh_config(path: &Path, contents: &str) -> Result<Option<String>> {
+    use toml_edit::{value, DocumentMut, Table};
+
+    let mut document = contents.parse::<DocumentMut>()?;
+    let defaults = toml::to_string(&gitsync::DefaultConfig::default())?.parse::<DocumentMut>()?;
+    let settings = document
+        .entry("defaults")
+        .or_insert_with(|| toml_edit::Item::Table(Table::new()));
+    let settings = settings
+        .as_table_like_mut()
+        .expect("validated default settings");
+    let mut changed = false;
+    for (key, item) in defaults.iter() {
+        if !settings.contains_key(key) {
+            settings.insert(key, item.clone());
+            changed = true;
+        }
+    }
+
+    if let Some(repositories) = document.get_mut("repositories") {
+        if let Some(repositories) = repositories.as_array_of_tables_mut() {
+            for repo in repositories.iter_mut() {
+                if !repo.contains_key("create") {
+                    repo.insert("create", value(false));
+                    changed = true;
+                }
+            }
+        } else if let Some(repositories) = repositories.as_array_mut() {
+            for repo in repositories
+                .iter_mut()
+                .filter_map(toml_edit::Value::as_inline_table_mut)
+            {
+                if !repo.contains_key("create") {
+                    repo.insert("create", toml_edit::Value::from(false));
+                    changed = true;
+                }
+            }
+        }
+    }
+    if !changed {
+        return Ok(Some(contents.into()));
+    }
+
+    let updated = document.to_string();
+    // Replace the file as a whole so other readers cannot see a partial document.
+    let target = path.canonicalize()?;
+    let metadata = fs::metadata(&target)?;
+    let mut file = tempfile::NamedTempFile::new_in(target.parent().expect("config parent"))?;
+    file.as_file().set_permissions(metadata.permissions())?;
+    file.write_all(updated.as_bytes())?;
+    if fs::read_to_string(path)? != contents || path.canonicalize()? != target {
+        return Ok(None);
+    }
+    file.persist(target)?;
+    Ok(Some(updated))
+}
+
+#[cfg(feature = "tray")]
+type Controls = Vec<gitsync::watch::WatchControl>;
+#[cfg(not(feature = "tray"))]
+type Controls = ();
+
+#[cfg(feature = "tray")]
+fn tray_options(cli: &Cli) -> (bool, Option<String>) {
+    let (enabled, icon) = match &cli.command {
+        Some(Commands::Watch {
+            tray, tray_icon, ..
+        }) => (*tray, tray_icon.clone()),
+        _ => (false, None),
+    };
+    (
+        enabled || std::env::var_os("GIT_SYNC_TRAY").is_some(),
+        icon.or_else(|| std::env::var("GIT_SYNC_TRAY_ICON").ok()),
+    )
+}
+
+fn start_workers(
+    cli: &Cli,
+    loader: &ConfigLoader,
+    journal: &Journal,
+    stop: watch::Receiver<bool>,
+    workers: &mut JoinSet<()>,
+) -> Result<Controls> {
+    #[cfg(feature = "tray")]
+    let mut controls = Vec::new();
+    #[cfg(feature = "tray")]
+    let tray_enabled = tray_options(cli).0;
+    #[cfg(feature = "tray")]
+    let suspension = if tray_enabled {
+        gitsync::runtime_state::SuspensionStore::load_default().ok()
+    } else {
+        None
+    };
+    let config = loader.load()?;
+    let (interval, debounce, min_interval, no_initial_sync, watch_paths) = match &cli.command {
+        Some(Commands::Watch {
+            interval,
+            debounce,
+            min_interval,
+            no_initial_sync,
+            watch_paths,
+            ..
+        }) => (
+            *interval,
+            *debounce,
+            *min_interval,
+            *no_initial_sync,
+            watch_paths.as_slice(),
+        ),
+        _ => (None, None, None, false, &[][..]),
+    };
+    let paths = configured_repositories_for_command(&config, &cli.command);
+    if paths.is_empty() {
+        info!("Waiting for repositories. Add a repository to the TOML configuration");
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for path in paths {
+        let identity = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if !seen.insert(identity) {
+            continue;
+        }
+        let repository = loader.load_for_repo(&path)?;
+        let mut sync_config = loader.to_sync_config(&path, cli.new_files, cli.remote.clone())?;
+        if repository.uri.is_some() {
+            sync_config.remote_name = "origin".into();
+            sync_config.branch_name = "main".into();
+            sync_config.target_branch = Some("main".into());
+            sync_config.conflict_branch = false;
+        }
+        let mut watch_config = resolve_repo_watch_config(
+            WatchConfig {
+                dry_run: cli.dry_run,
+                ..WatchConfig::default()
+            },
+            &config.defaults,
+            &repository,
+            debounce,
+            min_interval,
+            no_initial_sync,
+            watch_paths,
+        );
+        watch_config.periodic_sync_interval_ms =
+            resolve_watch_interval_ms(interval, repository.interval, config.defaults.sync_interval)
+                .filter(|interval| *interval > 0);
+        let journal = journal.clone();
+        let name = repository.name.unwrap_or_else(|| {
+            path.file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned()
+        });
+        let mut stop = stop.clone();
+        let dry_run = cli.dry_run;
+        let observer = (journal.clone(), path.clone(), name.clone());
+        let manager = WatchManager::new(&path, sync_config, watch_config)
+            .with_service_observer(repository.uri.clone(), move |result| {
+                observer.0.sync_result(&observer.1, &observer.2, result)
+            });
+        #[cfg(feature = "tray")]
+        let manager = match &suspension {
+            Some(store) => manager.with_suspension_store(store.clone()),
+            None => manager,
+        };
+        #[cfg(feature = "tray")]
+        let control = tray_enabled.then(|| manager.control_named(Some(name.clone())));
+        #[cfg(feature = "tray")]
+        controls.extend(control.iter().cloned());
+        workers.spawn(async move {
+            while !*stop.borrow() {
+                let preparation = match repository.uri.as_deref() {
+                    Some(uri) if !dry_run => {
+                        let (path, uri, create) = (path.clone(), uri.to_owned(), repository.create);
+                        tokio::task::spawn_blocking(move || provision::prepare(&path, &uri, create))
+                            .await
+                            .unwrap_or_else(|error| Err(error.into()))
+                    }
+                    _ if path.join(".git").exists() => Ok(()),
+                    _ => Err(anyhow::anyhow!(
+                        "No Git checkout available. Configure uri or initialize the checkout"
+                    )),
+                };
+                if *stop.borrow() {
+                    break;
+                }
+                #[cfg(feature = "tray")]
+                if let (Some(control), Err(error)) = (&control, &preparation) {
+                    control.set_watch_error(format!("{error:#}")).await;
+                }
+                match preparation {
+                    Ok(()) => {
+                        journal.report(&path, &name, None, "");
+                        match manager.watch_until(Some(stop.clone())).await {
+                            Ok(()) => break,
+                            Err(_) => journal.report(
+                                &path,
+                                &name,
+                                Some("Cannot watch the local folder"),
+                                "Check the folder path and access permissions. GitSync will retry.",
+                            ),
+                        }
+                    }
+                    Err(error) => journal.report(
+                        &path,
+                        &name,
+                        Some(&format!("{error:#}")),
+                        "Check the repository settings. GitSync will retry.",
+                    ),
+                }
+                tokio::select! {
+                    _ = time::sleep(Duration::from_secs(5)) => {}
+                    _ = stop.changed() => {}
+                }
+            }
+        });
+    }
+    #[cfg(not(feature = "tray"))]
+    return Ok(());
+    #[cfg(feature = "tray")]
+    Ok(controls)
+}

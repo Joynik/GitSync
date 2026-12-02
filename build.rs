@@ -3,6 +3,31 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=macos/Menu.swift");
+        println!("cargo:rerun-if-changed=macos/Info.plist");
+        let target = std::env::var("CARGO_CFG_TARGET_ARCH").expect("Cargo target architecture");
+        let arch = if target == "aarch64" {
+            "arm64"
+        } else {
+            "x86_64"
+        };
+        let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo output directory"));
+        let status = Command::new("xcrun")
+            .args([
+                "swiftc",
+                "-target",
+                &format!("{arch}-apple-macosx11.0"),
+                "-O",
+                "macos/Menu.swift",
+                "-o",
+            ])
+            .arg(out.join("GitSyncMenu"))
+            .status()
+            .expect("Install the Xcode command-line tools to build the GitSync menu app");
+        assert!(status.success(), "Could not build the GitSync menu app");
+    }
+
     let commit = std::env::var("GIT_COMMIT_HASH")
         .ok()
         .filter(|v| !v.trim().is_empty())

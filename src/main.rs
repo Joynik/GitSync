@@ -1,20 +1,16 @@
-use anyhow::Result;
+mod service;
+#[cfg(target_os = "macos")]
+mod service_macos;
+
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-#[cfg(feature = "tray")]
-use gitsync::runtime_state::SuspensionStore;
-#[cfg(feature = "tray")]
-use gitsync::watch::run_aggregate_tray;
 use gitsync::{
     watch_with_periodic_sync, Config, ConfigLoader, DefaultConfig, RepositoryConfig,
-    RepositorySynchronizer, SyncConfig, SyncError, WatchConfig, WatchManager,
+    RepositorySynchronizer, SyncConfig, SyncError, WatchConfig,
 };
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process;
-use tokio::task::JoinSet;
-use tokio::time;
-#[cfg(feature = "tray")]
-use tracing::warn;
 use tracing::{error, info};
 
 const CLI_VERSION: &str = concat!(
@@ -162,7 +158,14 @@ async fn main() {
 async fn run(cli: Cli) -> Result<()> {
     // Handle init command first (doesn't need repo)
     if let Some(Commands::Init { force }) = &cli.command {
-        return init_config(*force);
+        let config_path = gitsync::config::default_config_path()?;
+        if !write_config(&config_path, *force)? {
+            anyhow::bail!(
+                "Config file already exists at {:?}. Use --force to overwrite.",
+                config_path
+            );
+        }
+        return Ok(());
     }
     if let Some(Commands::Version) = &cli.command {
         return print_version();
@@ -177,8 +180,16 @@ async fn run(cli: Cli) -> Result<()> {
         loader = loader.with_config_path(config_path);
     }
 
+    if matches!(cli.command, None | Some(Commands::Watch { .. })) {
+        let config_path = loader.config_path()?;
+        write_config(&config_path, false)
+            .with_context(|| format!("Could not initialize config at {}", config_path.display()))?;
+    }
+
     if let Some(repo_path) = repo_path {
         run_for_single_repo(&cli, &loader, repo_path).await
+    } else if matches!(cli.command, None | Some(Commands::Watch { .. })) {
+        service::run(&cli, loader.config_path()?).await
     } else {
         run_for_configured_repositories(&cli, &loader).await
     }
@@ -264,17 +275,6 @@ fn resolve_repo_watch_config(
         cli_watch_paths.to_vec()
     };
     watch_config
-}
-
-struct MultiRepoWatchOptions {
-    cli_new_files: Option<bool>,
-    cli_remote: Option<String>,
-    watch_config: WatchConfig,
-    cli_interval_secs: Option<u64>,
-    cli_debounce: Option<f64>,
-    cli_min_interval: Option<f64>,
-    cli_no_initial_sync: bool,
-    cli_watch_paths: Vec<PathBuf>,
 }
 
 async fn run_for_single_repo(cli: &Cli, loader: &ConfigLoader, repo_path: PathBuf) -> Result<()> {
@@ -450,245 +450,10 @@ async fn run_for_configured_repositories(cli: &Cli, loader: &ConfigLoader) -> Re
             }
             Ok(())
         }
-        None => {
-            #[cfg(feature = "tray")]
-            let enable_tray = env::var("GIT_SYNC_TRAY").is_ok();
-            #[cfg(not(feature = "tray"))]
-            let enable_tray = false;
-
-            let tray_icon = env::var("GIT_SYNC_TRAY_ICON").ok();
-
-            let watch_config = WatchConfig {
-                dry_run: cli.dry_run,
-                enable_tray,
-                tray_icon,
-                ..WatchConfig::default()
-            };
-
-            if cli.dry_run {
-                info!(
-                    "Starting watch mode in DRY RUN mode (default) across {} repositories",
-                    repo_paths.len()
-                );
-            } else {
-                info!(
-                    "Starting watch mode (default) across {} repositories",
-                    repo_paths.len()
-                );
-            }
-
-            run_multi_repo_watch(
-                repo_paths,
-                loader,
-                MultiRepoWatchOptions {
-                    cli_new_files: cli.new_files,
-                    cli_remote: cli.remote.clone(),
-                    watch_config,
-                    cli_interval_secs: None,
-                    cli_debounce: None,
-                    cli_min_interval: None,
-                    cli_no_initial_sync: false,
-                    cli_watch_paths: Vec::new(),
-                },
-            )
-            .await
-        }
-        Some(Commands::Watch {
-            debounce,
-            min_interval,
-            interval,
-            no_initial_sync,
-            watch_paths,
-            #[cfg(feature = "tray")]
-            tray,
-            #[cfg(feature = "tray")]
-            tray_icon,
-        }) => {
-            #[cfg(feature = "tray")]
-            let enable_tray = *tray || env::var("GIT_SYNC_TRAY").is_ok();
-            #[cfg(not(feature = "tray"))]
-            let enable_tray = false;
-
-            #[cfg(feature = "tray")]
-            let tray_icon = tray_icon
-                .clone()
-                .or_else(|| env::var("GIT_SYNC_TRAY_ICON").ok());
-            #[cfg(not(feature = "tray"))]
-            let tray_icon: Option<String> = None;
-
-            let watch_config = WatchConfig {
-                dry_run: cli.dry_run,
-                enable_tray,
-                tray_icon,
-                ..WatchConfig::default()
-            };
-
-            if cli.dry_run {
-                info!(
-                    "Starting watch mode in DRY RUN mode across {} repositories",
-                    repo_paths.len()
-                );
-            } else {
-                info!(
-                    "Starting watch mode across {} repositories",
-                    repo_paths.len()
-                );
-            }
-
-            run_multi_repo_watch(
-                repo_paths,
-                loader,
-                MultiRepoWatchOptions {
-                    cli_new_files: cli.new_files,
-                    cli_remote: cli.remote.clone(),
-                    watch_config,
-                    cli_interval_secs: *interval,
-                    cli_debounce: *debounce,
-                    cli_min_interval: *min_interval,
-                    cli_no_initial_sync: *no_initial_sync,
-                    cli_watch_paths: watch_paths.clone(),
-                },
-            )
-            .await
-        }
-        Some(Commands::Init { .. }) | Some(Commands::Version) => unreachable!(),
-    }
-}
-
-async fn run_multi_repo_watch(
-    repo_paths: Vec<PathBuf>,
-    loader: &ConfigLoader,
-    options: MultiRepoWatchOptions,
-) -> Result<()> {
-    let mut join_set = JoinSet::new();
-    let defaults = loader.load()?.defaults;
-    #[cfg(feature = "tray")]
-    let aggregate_tray_enabled = options.watch_config.enable_tray;
-    #[cfg(feature = "tray")]
-    let mut controls = Vec::new();
-    #[cfg(feature = "tray")]
-    let suspension_store = if aggregate_tray_enabled {
-        match SuspensionStore::load_default() {
-            Ok(store) => {
-                info!(path = %store.path().display(), "Loaded persistent suspension state");
-                Some(store)
-            }
-            Err(error) => {
-                warn!(%error, "Unable to load persistent suspension state; continuing with in-memory state");
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    for repo_path in repo_paths {
-        info!("Watching repository: {}", repo_path.display());
-        let sync_config = loader.to_sync_config(
-            &repo_path,
-            options.cli_new_files,
-            options.cli_remote.clone(),
-        )?;
-        let repo_config = loader.load_for_repo(&repo_path)?;
-        let interval_ms = resolve_watch_interval_ms(
-            options.cli_interval_secs,
-            repo_config.interval,
-            defaults.sync_interval,
-        );
-        let repo_watch_config = resolve_repo_watch_config(
-            options.watch_config.clone(),
-            &defaults,
-            &repo_config,
-            options.cli_debounce,
-            options.cli_min_interval,
-            options.cli_no_initial_sync,
-            &options.cli_watch_paths,
-        );
-
-        #[cfg(feature = "tray")]
-        if aggregate_tray_enabled {
-            let mut controlled_watch_config = repo_watch_config;
-            controlled_watch_config.enable_tray = false;
-            controlled_watch_config.periodic_sync_interval_ms = interval_ms;
-            let manager = WatchManager::new(&repo_path, sync_config, controlled_watch_config);
-            let manager = if let Some(store) = suspension_store.clone() {
-                manager.with_suspension_store(store)
-            } else {
-                manager
-            };
-            let control = manager.control_named(repo_config.name.clone());
-            controls.push(control.clone());
-            let repo_uri = repo_config.uri.clone();
-            join_set.spawn(async move {
-                loop {
-                    if control.is_shutdown_requested() {
-                        return Ok(());
-                    }
-                    if let Err(error) = ensure_repository_exists(&repo_path, repo_uri.as_deref()) {
-                        control.set_watch_error(error.to_string()).await;
-                        time::sleep(std::time::Duration::from_secs(5)).await;
-                        continue;
-                    }
-                    match manager.watch().await {
-                        Ok(()) => return Ok(()),
-                        Err(error) => {
-                            control.set_watch_error(error.to_string()).await;
-                            error!(repo = %repo_path.display(), %error, "Repository watcher failed; retrying");
-                            time::sleep(std::time::Duration::from_secs(5)).await;
-                        }
-                    }
-                }
-            });
-            continue;
-        }
-
-        let repo_uri = repo_config.uri.clone();
-        let mut supervised_watch_config = repo_watch_config;
-        supervised_watch_config.periodic_sync_interval_ms = interval_ms;
-        let manager = WatchManager::new(&repo_path, sync_config, supervised_watch_config);
-        join_set.spawn(async move {
-            loop {
-                if let Err(error) = ensure_repository_exists(&repo_path, repo_uri.as_deref()) {
-                    error!(repo = %repo_path.display(), %error, "Repository unavailable; retrying");
-                    time::sleep(std::time::Duration::from_secs(5)).await;
-                    continue;
-                }
-                match manager.watch().await {
-                    Ok(()) => return Ok(()),
-                    Err(error) => {
-                        error!(repo = %repo_path.display(), %error, "Repository watcher failed; retrying");
-                        time::sleep(std::time::Duration::from_secs(5)).await;
-                    }
-                }
-            }
-        });
-    }
-
-    #[cfg(feature = "tray")]
-    if aggregate_tray_enabled {
-        let tray_icon = options.watch_config.tray_icon.clone();
-        join_set.spawn(async move {
-            run_aggregate_tray(controls, tray_icon)
-                .await
-                .map_err(anyhow::Error::from)
-        });
-    }
-
-    while let Some(join_result) = join_set.join_next().await {
-        match join_result {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                join_set.abort_all();
-                return Err(e);
-            }
-            Err(e) => {
-                join_set.abort_all();
-                return Err(anyhow::anyhow!("Watch task failed: {}", e));
-            }
+        None | Some(Commands::Watch { .. } | Commands::Init { .. } | Commands::Version) => {
+            unreachable!("handled before running one-shot commands")
         }
     }
-
-    Ok(())
 }
 
 fn print_version() -> Result<()> {
@@ -742,37 +507,42 @@ async fn run_sync(repo_path: &std::path::Path, config: SyncConfig) -> Result<()>
     Ok(())
 }
 
-fn init_config(force: bool) -> Result<()> {
-    use gitsync::config::{create_example_config, default_config_path};
+fn write_config(config_path: &Path, force: bool) -> Result<bool> {
+    use gitsync::config::create_example_config;
     use std::fs;
     use std::io::{ErrorKind, Write};
 
-    let config_path = default_config_path()?;
-    let config_dir = config_path.parent().expect("config path has a parent");
+    if !force {
+        match fs::symlink_metadata(config_path) {
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    let config_dir = config_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(config_dir)?;
 
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(!force)
-        .create(force)
-        .truncate(force)
-        .open(&config_path)
-        .map_err(|error| {
-            if !force && error.kind() == ErrorKind::AlreadyExists {
-                anyhow::anyhow!(
-                    "Config file already exists at {:?}. Use --force to overwrite.",
-                    config_path
-                )
-            } else {
-                error.into()
-            }
-        })?;
-    file.write_all(create_example_config().as_bytes())?;
+    let contents = create_example_config();
+    if force {
+        fs::write(config_path, contents)?;
+    } else {
+        let mut file = tempfile::NamedTempFile::new_in(config_dir)?;
+        file.write_all(contents.as_bytes())?;
+        match file.persist_noclobber(config_path) {
+            Ok(_) => {}
+            Err(error) if error.error.kind() == ErrorKind::AlreadyExists => return Ok(false),
+            Err(error) => return Err(error.error.into()),
+        }
+    }
 
     println!("Created config file at {:?}", config_path);
     println!("Edit this file to configure your repositories.");
 
-    Ok(())
+    Ok(true)
 }
 
 /// Clone repository if it doesn't exist and GIT_SYNC_REPOSITORY is set
