@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.13.0 — 2026-12-02
+
+### Changed
+
+- Give GitSync its own application and tray icons, with theme-aware macOS menu bar icons.
+- Show distinct syncing, paused, and error indicators.
+
 ## 0.12.0 — 2026-12-02
 
 ### Added

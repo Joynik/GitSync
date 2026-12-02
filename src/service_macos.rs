@@ -31,11 +31,26 @@ pub fn launch(snapshot: &Path, log: &Path, brew: Option<&Path>) -> Result<()> {
     let executable = contents.join("MacOS/GitSyncMenu");
     let binary = include_bytes!(concat!(env!("OUT_DIR"), "/GitSyncMenu"));
     let plist = include_bytes!("../macos/Info.plist");
-    let icon = include_bytes!("../assets/git-icon-64.png");
+    let icons: &[(&str, &[u8])] = &[
+        ("GitSync.png", include_bytes!("../assets/gitsync-menu.png")),
+        (
+            "GitSync-sync.png",
+            include_bytes!("../assets/gitsync-menu-sync.png"),
+        ),
+        (
+            "GitSync-pause.png",
+            include_bytes!("../assets/gitsync-menu-pause.png"),
+        ),
+        (
+            "GitSync-error.png",
+            include_bytes!("../assets/gitsync-menu-error.png"),
+        ),
+        ("GitSync.icns", include_bytes!("../assets/GitSync.icns")),
+    ];
     let mut digest = DefaultHasher::new();
     binary.hash(&mut digest);
     plist.hash(&mut digest);
-    icon.hash(&mut digest);
+    icons.hash(&mut digest);
     let fingerprint = format!("{:016x}", digest.finish());
     let marker = contents.join("Resources/Build");
     if !executable.is_file() || fs::read_to_string(&marker).ok().as_deref() != Some(&fingerprint) {
@@ -47,7 +62,9 @@ pub fn launch(snapshot: &Path, log: &Path, brew: Option<&Path>) -> Result<()> {
         file.persist(&executable)?;
         fs::write(contents.join("Info.plist"), plist)?;
         fs::create_dir_all(marker.parent().unwrap())?;
-        fs::write(contents.join("Resources/GitSync.png"), icon)?;
+        for (name, data) in icons {
+            fs::write(contents.join("Resources").join(name), data)?;
+        }
         fs::write(&marker, &fingerprint)?;
         let signed = Command::new("/usr/bin/codesign")
             .args(["--force", "--sign", "-"])

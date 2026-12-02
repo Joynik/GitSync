@@ -104,8 +104,11 @@ menu stays available when you stop the service.
 mise run verify
 ```
 
-The optional `tray` Cargo feature uses the StatusNotifier protocol on Linux. Building the macOS menu
-requires the Xcode command-line tools.
+The macOS menu icon follows the system appearance. The optional `tray` Cargo feature on Linux uses
+StatusNotifier with a high-contrast GitSync icon. If your Linux icon theme supports symbolic icons,
+install `assets/gitsync-symbolic.svg` in that theme and pass `--tray-icon gitsync-symbolic`.
+
+Building the macOS menu requires the Xcode command-line tools.
 
 ## License
 

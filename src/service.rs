@@ -3,6 +3,7 @@ use super::{
     Commands,
 };
 use anyhow::Result;
+use gitsync::watch::ServiceSyncEvent;
 use gitsync::{provision, ConfigLoader, SyncError, WatchConfig, WatchManager};
 use std::collections::BTreeMap;
 use std::fs;
@@ -26,6 +27,7 @@ struct RepositoryStatus {
     name: String,
     message: Option<String>,
     notify: bool,
+    syncing: bool,
     #[serde(skip)]
     action: String,
     #[serde(skip)]
@@ -39,13 +41,19 @@ impl Journal {
 
     fn update(&self, key: &Path, name: &str, message: Option<&str>, action: &str, notify: bool) {
         let mut messages = self.messages.lock().expect("journal lock");
-        if messages.get(key).is_some_and(|previous| {
-            previous.message.as_deref() == message
+        if let Some(previous) = messages.get_mut(key) {
+            if previous.message.as_deref() == message
                 && previous.name == name
                 && previous.action == action
                 && previous.notify == notify
-        }) {
-            return;
+            {
+                if previous.syncing {
+                    previous.syncing = false;
+                    #[cfg(target_os = "macos")]
+                    self.publish_snapshot(&messages);
+                }
+                return;
+            }
         }
         if let Some(message) = message {
             error!(repository = name, %message, "{action}");
@@ -56,6 +64,7 @@ impl Journal {
                 name: name.into(),
                 message: message.map(str::to_owned),
                 notify,
+                syncing: false,
                 action: action.into(),
                 since: jiff::Timestamp::now(),
             },
@@ -83,6 +92,23 @@ impl Journal {
         }
 
         #[cfg(target_os = "macos")]
+        self.publish_snapshot(messages);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sync_started(&self, path: &Path) {
+        if self.snapshot.is_none() {
+            return;
+        }
+        let mut messages = self.messages.lock().expect("journal lock");
+        if let Some(status) = messages.get_mut(path) {
+            status.syncing = true;
+            self.publish_snapshot(&messages);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn publish_snapshot(&self, messages: &BTreeMap<PathBuf, RepositoryStatus>) {
         if let Some(snapshot) = &self.snapshot {
             let result = (|| -> Result<()> {
                 let mut file = tempfile::NamedTempFile::new_in(snapshot.parent().unwrap())?;
@@ -436,10 +462,18 @@ fn start_workers(
         let mut stop = stop.clone();
         let dry_run = cli.dry_run;
         let observer = (journal.clone(), path.clone(), name.clone());
-        let manager = WatchManager::new(&path, sync_config, watch_config)
-            .with_service_observer(repository.uri.clone(), move |result| {
-                observer.0.sync_result(&observer.1, &observer.2, result)
-            });
+        let manager = WatchManager::new(&path, sync_config, watch_config).with_service_observer(
+            repository.uri.clone(),
+            move |event| match event {
+                ServiceSyncEvent::Started => {
+                    #[cfg(target_os = "macos")]
+                    observer.0.sync_started(&observer.1);
+                }
+                ServiceSyncEvent::Finished(result) => {
+                    observer.0.sync_result(&observer.1, &observer.2, result);
+                }
+            },
+        );
         #[cfg(feature = "tray")]
         let manager = match &suspension {
             Some(store) => manager.with_suspension_store(store.clone()),

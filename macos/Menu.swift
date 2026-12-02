@@ -6,6 +6,7 @@ struct RepositoryStatus: Decodable {
     let name: String
     let message: String?
     let notify: Bool
+    let syncing: Bool?
 }
 
 struct ServiceSnapshot: Decodable {
@@ -20,6 +21,13 @@ private enum ServiceAction: Int, CaseIterable {
     var title: String { "\(command.capitalized) Service" }
 }
 
+private enum MenuIcon: String, CaseIterable {
+    case idle = "GitSync"
+    case sync = "GitSync-sync"
+    case pause = "GitSync-pause"
+    case error = "GitSync-error"
+}
+
 final class Menu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     private let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let center = UNUserNotificationCenter.current()
@@ -27,13 +35,14 @@ final class Menu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDeleg
     private let log: URL
     private let brew: URL?
     private var serviceCommandRunning = false
-    private lazy var icon: NSImage? = {
-        guard let url = Bundle.main.url(forResource: "GitSync", withExtension: "png"),
+    private lazy var icons: [MenuIcon: NSImage] = Dictionary(uniqueKeysWithValues: MenuIcon.allCases.compactMap { state in
+        guard let url = Bundle.main.url(forResource: state.rawValue, withExtension: "png"),
               let image = NSImage(contentsOf: url) else { return nil }
         image.size = NSSize(width: 18, height: 18)
+        image.isTemplate = true
         image.accessibilityDescription = "GitSync"
-        return image
-    }()
+        return (state, image)
+    })
     private var previous: [String: String] = [:]
     private var timer: Timer?
     private var notificationsAllowed = false
@@ -53,8 +62,6 @@ final class Menu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDeleg
                 app.terminate()
             }
         }
-        status.button?.image = icon
-        status.button?.title = icon == nil ? "GitSync" : ""
         center.delegate = self
         center.requestAuthorization(options: [.alert, .sound]) { [weak self] allowed, _ in
             DispatchQueue.main.async {
@@ -78,12 +85,25 @@ final class Menu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDeleg
         let repositories = running ? (state?.repositories ?? [:]) : [:]
         let menu = NSMenu()
         menu.autoenablesItems = false
+        let iconState: MenuIcon
+        if !running {
+            iconState = .pause
+        } else if repositories.values.contains(where: { $0.message != nil }) {
+            iconState = .error
+        } else if repositories.values.contains(where: { $0.syncing == true }) {
+            iconState = .sync
+        } else {
+            iconState = .idle
+        }
+        let icon = icons[iconState] ?? icons[.idle]
+        status.button?.image = icon
+        status.button?.title = icon == nil ? "GitSync" : ""
         status.button?.toolTip = running ? "GitSync is running" : "GitSync is stopped"
         let summary = running ? (repositories.isEmpty ? "Waiting for repositories" : "Service is running") : "Service is stopped"
         menu.addItem(withTitle: summary, action: nil, keyEquivalent: "").isEnabled = false
         var current: [String: String] = [:]
         for (key, repo) in repositories.sorted(by: { $0.value.name < $1.value.name }) {
-            let message = repo.message ?? "No issues"
+            let message = repo.message ?? (repo.syncing == true ? "Synchronizing" : "No issues")
             menu.addItem(withTitle: "\(repo.name) · \(message)", action: nil, keyEquivalent: "").isEnabled = false
             if notificationsAllowed, repo.notify, let problem = repo.message {
                 current[key] = problem

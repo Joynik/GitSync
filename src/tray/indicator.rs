@@ -6,9 +6,9 @@ use tracing::{info, warn};
 
 use super::state::{AggregateTrayState, TrayCommand, TrayState, TrayStatus};
 
-const ICON_32_PNG: &[u8] = include_bytes!("../../assets/git-icon-32.png");
-const ICON_48_PNG: &[u8] = include_bytes!("../../assets/git-icon-48.png");
-const ICON_64_PNG: &[u8] = include_bytes!("../../assets/git-icon-64.png");
+const ICON_32_PNG: &[u8] = include_bytes!("../../assets/gitsync-32.png");
+const ICON_48_PNG: &[u8] = include_bytes!("../../assets/gitsync-48.png");
+const ICON_64_PNG: &[u8] = include_bytes!("../../assets/gitsync-64.png");
 
 const OVERLAY_SYNC_32: &[u8] = include_bytes!("../../assets/overlay-sync-32.png");
 const OVERLAY_SYNC_48: &[u8] = include_bytes!("../../assets/overlay-sync-48.png");
@@ -66,7 +66,7 @@ struct OverlayIcons {
 /// How the base icon is resolved.
 #[derive(Debug, Clone)]
 enum IconSource {
-    /// Use the bundled git icon pixmaps (default).
+    /// Use the bundled GitSync icon pixmaps (default).
     Bundled,
     /// Use a freedesktop icon name resolved from the system icon theme.
     Name(String),

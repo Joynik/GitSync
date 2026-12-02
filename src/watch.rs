@@ -197,9 +197,15 @@ impl Default for WatchConfig {
     }
 }
 
-/// Manages file system watching and automatic synchronization
-type SyncObserver = dyn Fn(&Result<()>) + Send + Sync;
+/// Lifecycle events for the synchronization attempt observed by the service.
+pub enum ServiceSyncEvent<'a> {
+    Started,
+    Finished(&'a Result<()>),
+}
 
+type SyncObserver = dyn Fn(ServiceSyncEvent<'_>) + Send + Sync;
+
+/// Manages file system watching and automatic synchronization.
 pub struct WatchManager {
     service_observer: Option<Box<SyncObserver>>,
     managed_uri: Option<String>,
@@ -428,7 +434,7 @@ impl WatchManager {
     pub fn with_service_observer(
         mut self,
         managed_uri: Option<String>,
-        observer: impl Fn(&Result<()>) + Send + Sync + 'static,
+        observer: impl Fn(ServiceSyncEvent<'_>) + Send + Sync + 'static,
     ) -> Self {
         self.managed_uri = managed_uri;
         self.service_observer = Some(Box::new(observer));
@@ -1301,6 +1307,10 @@ impl WatchManager {
         #[cfg(feature = "tray")]
         self.notify_sync_state_changed();
 
+        if let Some(observer) = &self.service_observer {
+            observer(ServiceSyncEvent::Started);
+        }
+
         // Run the sync and ensure we clear the syncing flag regardless of outcome
         let result: Result<()> = if self.watch_config.dry_run {
             info!("DRY RUN: Would perform sync now");
@@ -1350,7 +1360,7 @@ impl WatchManager {
         self.notify_sync_state_changed();
 
         if let Some(observer) = &self.service_observer {
-            observer(&result);
+            observer(ServiceSyncEvent::Finished(&result));
         } else if let Err(ref err) = result {
             error!(error = %err, "perform_sync finished with error");
         } else {

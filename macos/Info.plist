@@ -10,6 +10,8 @@
     <string>GitSync</string>
     <key>CFBundleDisplayName</key>
     <string>GitSync</string>
+    <key>CFBundleIconFile</key>
+    <string>GitSync.icns</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleVersion</key>
