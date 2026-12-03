@@ -1,3 +1,4 @@
+use super::service_status::{self, ServiceIdentity};
 use super::{
     configured_repositories_for_command, resolve_repo_watch_config, resolve_watch_interval_ms, Cli,
     Commands,
@@ -18,8 +19,10 @@ use tracing::{error, info};
 struct Journal {
     path: PathBuf,
     messages: Arc<Mutex<BTreeMap<PathBuf, RepositoryStatus>>>,
+    identity: Option<Arc<ServiceIdentity>>,
+    status_path: PathBuf,
     #[cfg(target_os = "macos")]
-    snapshot: Option<PathBuf>,
+    menu_snapshot: Option<PathBuf>,
 }
 
 #[derive(serde::Serialize)]
@@ -32,6 +35,13 @@ struct RepositoryStatus {
     action: String,
     #[serde(skip)]
     since: jiff::Timestamp,
+}
+
+#[derive(serde::Serialize)]
+struct ServiceSnapshot<'a> {
+    #[serde(flatten)]
+    identity: &'a ServiceIdentity,
+    repositories: &'a BTreeMap<PathBuf, RepositoryStatus>,
 }
 
 impl Journal {
@@ -49,7 +59,6 @@ impl Journal {
             {
                 if previous.syncing {
                     previous.syncing = false;
-                    #[cfg(target_os = "macos")]
                     self.publish_snapshot(&messages);
                 }
                 return;
@@ -91,15 +100,11 @@ impl Journal {
             error!(%error, path = %self.path.display(), "Could not update the error log");
         }
 
-        #[cfg(target_os = "macos")]
         self.publish_snapshot(messages);
     }
 
     #[cfg(target_os = "macos")]
     fn sync_started(&self, path: &Path) {
-        if self.snapshot.is_none() {
-            return;
-        }
         let mut messages = self.messages.lock().expect("journal lock");
         if let Some(status) = messages.get_mut(path) {
             status.syncing = true;
@@ -107,24 +112,45 @@ impl Journal {
         }
     }
 
-    #[cfg(target_os = "macos")]
     fn publish_snapshot(&self, messages: &BTreeMap<PathBuf, RepositoryStatus>) {
-        if let Some(snapshot) = &self.snapshot {
-            let result = (|| -> Result<()> {
-                let mut file = tempfile::NamedTempFile::new_in(snapshot.parent().unwrap())?;
-                serde_json::to_writer(
-                    &mut file,
-                    &serde_json::json!({
-                        "pid": std::process::id(),
-                        "repositories": messages,
-                    }),
-                )?;
-                file.persist(snapshot)?;
-                Ok(())
-            })();
-            if let Err(error) = result {
-                error!(%error, "Could not write macOS menu status");
+        let Some(identity) = &self.identity else {
+            #[cfg(target_os = "macos")]
+            if let Some(path) = &self.menu_snapshot {
+                #[derive(serde::Serialize)]
+                struct MenuSnapshot<'a> {
+                    pid: u32,
+                    repositories: &'a BTreeMap<PathBuf, RepositoryStatus>,
+                }
+                Self::write_snapshot(
+                    path,
+                    &MenuSnapshot {
+                        pid: std::process::id(),
+                        repositories: messages,
+                    },
+                );
             }
+            return;
+        };
+        let snapshot = ServiceSnapshot {
+            identity,
+            repositories: messages,
+        };
+        Self::write_snapshot(&self.status_path, &snapshot);
+        #[cfg(target_os = "macos")]
+        if let Some(path) = &self.menu_snapshot {
+            Self::write_snapshot(path, &snapshot);
+        }
+    }
+
+    fn write_snapshot(path: &Path, snapshot: &impl serde::Serialize) {
+        let result = (|| -> Result<()> {
+            let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+            serde_json::to_writer(&mut file, snapshot)?;
+            file.persist(path)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            error!(%error, path = %path.display(), "Could not write service status");
         }
     }
 
@@ -203,7 +229,7 @@ pub async fn run(cli: &Cli, config_path: PathBuf) -> Result<()> {
         None
     };
     #[cfg(target_os = "macos")]
-    let snapshot = if brew.is_some() {
+    let menu_snapshot = if brew.is_some() {
         super::service_macos::application_directory()
             .and_then(|dir| {
                 fs::create_dir_all(&dir)?;
@@ -213,15 +239,21 @@ pub async fn run(cli: &Cli, config_path: PathBuf) -> Result<()> {
     } else {
         menu_dir.as_ref().map(|dir| dir.path().join("status.json"))
     };
+    let identity = ServiceIdentity::current()
+        .map_err(|error| error!(%error, "Could not identify the watch process"))
+        .ok()
+        .map(Arc::new);
     let journal = Journal {
+        identity,
+        status_path: service_status::path(&config_path),
         path: log,
         messages: Arc::default(),
         #[cfg(target_os = "macos")]
-        snapshot,
+        menu_snapshot,
     };
     journal.publish(&BTreeMap::new());
     #[cfg(target_os = "macos")]
-    if let Some(snapshot) = &journal.snapshot {
+    if let Some(snapshot) = &journal.menu_snapshot {
         if let Err(error) = super::service_macos::launch(snapshot, &journal.path, brew.as_deref()) {
             error!(%error, "Could not launch the GitSync menu");
         }

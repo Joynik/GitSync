@@ -1,6 +1,7 @@
 mod service;
 #[cfg(target_os = "macos")]
 mod service_macos;
+mod service_status;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -118,6 +119,13 @@ enum Commands {
         force: bool,
     },
 
+    /// Show the running watch service status
+    Status {
+        /// Output the service version and PID as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Show version information
     Version,
 }
@@ -125,6 +133,8 @@ enum Commands {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
+
+    let status_command = matches!(cli.command, Some(Commands::Status { .. }));
 
     // Initialize logging (default to INFO unless overridden)
     let filter_level = if cli.verbose {
@@ -142,7 +152,11 @@ async fn main() {
     tracing_subscriber::fmt().with_env_filter(env_filter).init();
 
     if let Err(e) = run(cli).await {
-        error!("Error: {}", e);
+        if status_command {
+            eprintln!("GitSync status: {e:#}");
+        } else {
+            error!("Error: {}", e);
+        }
 
         // Exit with appropriate code
         let exit_code = if let Some(sync_error) = e.downcast_ref::<SyncError>() {
@@ -178,6 +192,10 @@ async fn run(cli: Cli) -> Result<()> {
     let mut loader = ConfigLoader::new();
     if let Some(config_path) = &cli.config {
         loader = loader.with_config_path(config_path);
+    }
+
+    if let Some(Commands::Status { json }) = cli.command {
+        return service_status::print(&loader.config_path()?, json);
     }
 
     if matches!(cli.command, None | Some(Commands::Watch { .. })) {
@@ -234,7 +252,7 @@ fn configured_repositories_for_command(
             .iter()
             .map(|repo| repo.path.clone())
             .collect(),
-        Some(Commands::Init { .. }) | Some(Commands::Version) => vec![],
+        Some(Commands::Init { .. } | Commands::Version | Commands::Status { .. }) => vec![],
     }
 }
 
@@ -404,7 +422,7 @@ async fn run_for_single_repo(cli: &Cli, loader: &ConfigLoader, repo_path: PathBu
                 .await
                 .map_err(|e| anyhow::anyhow!(e))
         }
-        Some(Commands::Init { .. }) | Some(Commands::Version) => unreachable!(),
+        Some(Commands::Init { .. } | Commands::Version | Commands::Status { .. }) => unreachable!(),
     }
 }
 
@@ -450,7 +468,13 @@ async fn run_for_configured_repositories(cli: &Cli, loader: &ConfigLoader) -> Re
             }
             Ok(())
         }
-        None | Some(Commands::Watch { .. } | Commands::Init { .. } | Commands::Version) => {
+        None
+        | Some(
+            Commands::Watch { .. }
+            | Commands::Init { .. }
+            | Commands::Version
+            | Commands::Status { .. },
+        ) => {
             unreachable!("handled before running one-shot commands")
         }
     }

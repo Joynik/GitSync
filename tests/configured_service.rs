@@ -174,3 +174,57 @@ fn service_reloads_prepares_and_resumes_after_a_merge_conflict() -> Result<()> {
     });
     Ok(())
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn status_reports_the_watch_process_and_rejects_invalid_snapshots() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let config = root.path().join("custom.toml");
+    let snapshot = config.with_added_extension("status.json");
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gitsync"));
+        command.args(["--config"]).arg(&config);
+        command
+            .env("GIT_SYNC_NO_MENU", "1")
+            .env_remove("GIT_SYNC_DIRECTORY");
+        command
+    };
+    let status = || command().args(["status", "--json"]).output();
+    let check_error = |message: &str| -> Result<()> {
+        let output = status()?;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(stderr.contains(message), "{stderr}");
+        Ok(())
+    };
+
+    check_error("No watch service status")?;
+    assert!(!config.exists());
+    fs::write(&config, "")?;
+    let mut service = Service(command().arg("watch").stdout(Stdio::null()).spawn()?);
+    wait_for("watch snapshot", || snapshot.is_file());
+
+    let output = status()?;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout)?,
+        serde_json::json!({ "version": env!("CARGO_PKG_VERSION"), "pid": service.0.id() })
+    );
+    let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&snapshot)?)?;
+    assert!(saved["repositories"].is_object());
+
+    service.0.kill()?;
+    service.0.wait()?;
+    check_error("Stale service status")?;
+
+    // A different live process can occupy the PID from a stale snapshot.
+    saved["pid"] = serde_json::json!(std::process::id());
+    saved["process_start"] = serde_json::json!("previous-process-start");
+    fs::write(&snapshot, serde_json::to_vec(&saved)?)?;
+    check_error("Stale service status")?;
+
+    fs::write(&snapshot, b"{broken")?;
+    check_error("Invalid service status")?;
+    Ok(())
+}

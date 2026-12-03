@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.14.0 — 2026-12-03
+
+### Added
+
+- Report the running watch service version and PID with `gitsync status --json`.
+
 ## 0.13.0 — 2026-12-02
 
 ### Changed

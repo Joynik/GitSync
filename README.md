@@ -106,6 +106,19 @@ in the service environment if you run without a graphical session.
 If you installed GitSync with Homebrew, the macOS menu can start, restart, or stop the service. The
 menu stays available when you stop the service.
 
+## Service status
+
+On macOS and Linux, run the following command to get the running watch service's version and PID:
+
+```sh
+gitsync status --json
+```
+
+The service writes the snapshot to `~/.config/gitsync/config.toml.status.json` even when the menu is
+disabled. If you start the service with `--config <path>`, pass the same path to `status`. GitSync
+appends `.status.json` to that path. The command exits with an error if the snapshot is missing,
+stale, or invalid.
+
 ## Development
 
 ```sh
