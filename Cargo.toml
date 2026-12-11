@@ -9,6 +9,9 @@ license = "MIT"
 keywords = ["auto-commit", "backup", "git", "sync", "watch"]
 categories = ["command-line-utilities", "development-tools"]
 
+[package.metadata.cargo-machete]
+ignored = []
+
 [features]
 tray = ["image", "ksni"]
 

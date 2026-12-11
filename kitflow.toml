@@ -1,6 +1,6 @@
 schema = 1
 migrated_box_version = 1
-box_version = 11
+box_version = 14
 
 [selection]
 components = ["rust", "cargo-machete", "rumdl", "rust-tests", "env-example", "agents"]
@@ -41,7 +41,7 @@ once = false
 path = "Cargo.toml"
 kind = "file"
 key = ""
-sha256 = "fb46936a69fd755cb81d14ec1b62432555b16efdd1ffb52d688300fd4c8c7f10"
+sha256 = "3839cd8d51940c9fc9cf8b25990ef01c0028efaaca5db9d89c04bf82da499f60"
 once = true
 
 [state.artifacts.rustfmt]
