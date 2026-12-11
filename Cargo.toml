@@ -14,15 +14,15 @@ tray = ["image", "ksni"]
 
 [dependencies]
 anyhow = "1.0.105"
-jiff = "1.1.0"
 clap = { version = "4.6.10", features = ["derive"] }
 directories = "6.0.0"
 git2 = "0.21.0"
 hostname = "0.4.2"
 image = { version = "0.25.10", default-features = false, features = ["png"], optional = true }
+jiff = "1.1.1"
 ksni = { version = "0.3.8", optional = true }
 notify = "9.0.0"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0"
 shellexpand = "3.1.2"
 thiserror = "2.0.21"
