@@ -215,3 +215,6 @@ cargo build --manifest-path Cargo.toml --workspace --release --quiet --message-f
 )
 '''
 # kitflow:end task.build-release
+
+[task_config]
+shell = "sh -o errexit -c"

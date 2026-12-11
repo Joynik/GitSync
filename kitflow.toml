@@ -7,7 +7,7 @@ components = ["rust", "cargo-machete", "rumdl", "rust-tests", "env-example", "ag
 excluded = []
 
 [state]
-seeded_mise_keys = [["env", "PROJECT_RUST_DIRECTORY"], ["env", "_", "file"], ["settings", "task", "quiet"], ["settings", "task", "run_auto_install"], ["vars", "rust_directory"]]
+seeded_mise_keys = [["env", "PROJECT_RUST_DIRECTORY"], ["env", "_", "file"], ["settings", "task", "quiet"], ["settings", "task", "run_auto_install"], ["task_config", "shell"], ["vars", "rust_directory"]]
 
 [state.artifacts.readme]
 path = "README.md"
@@ -198,5 +198,11 @@ key = "build-release"
 sha256 = "bf4219ca7f4426ee9284e97762efd06ad4f7176387ed5e6297d59612c8a72022"
 once = false
 
+[state.artifacts."defaults.task-shell"]
+path = "mise.toml"
+kind = "defaults"
+key = ""
+sha256 = "82b747009d13fd4229b2efae15b398bec1a11f60e76951e7aeb8fb8a23cf4268"
+once = true
 [source]
 kind = "user-box"
