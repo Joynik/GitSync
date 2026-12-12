@@ -48,6 +48,10 @@ mise run build
 ./target/debug/gitsync /path/to/repo watch
 ```
 
+Only watch mode accepts `--dry-run`. Use `sync --check-only` to check readiness. When a repository
+has a configured `uri`, the selected remote must use that address for both fetch and push. GitSync
+compares the current branch with the same branch on that remote.
+
 Pass `--watch-path` once per repository-relative path to limit what watch mode monitors. Use
 `watch --help` for timing options.
 

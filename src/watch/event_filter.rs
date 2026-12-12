@@ -1,94 +1,83 @@
 use git2::Repository;
 use notify::{Event, EventKind};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use tracing::debug;
 
-pub(super) struct EventFilter;
+pub(super) struct EventFilter {
+    root: PathBuf,
+    repo: Option<Repository>,
+}
 
 impl EventFilter {
-    pub(super) fn should_process_event(repo_path: &Path, event: &Event) -> bool {
-        if Self::is_git_internal(event) {
-            debug!("Ignoring git internal event");
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self {
+            root: path.canonicalize().unwrap_or(path),
+            repo: None,
+        }
+    }
+
+    pub(super) fn should_process_event(&mut self, event: &Event) -> bool {
+        if !Self::is_relevant_change(event) {
             return false;
         }
 
-        let repo = match Repository::open(repo_path) {
-            Ok(r) => r,
-            Err(e) => {
-                debug!("Failed to open repository for gitignore check: {}", e);
+        // A rename may cross an ignore boundary. Either endpoint can require a sync.
+        event.paths.iter().any(|path| {
+            let Ok(relative) = path.strip_prefix(&self.root) else {
+                return false;
+            };
+            if relative.components().any(|part| part.as_os_str() == ".git") {
                 return false;
             }
-        };
-
-        let should_ignore = event
-            .paths
-            .iter()
-            .any(|path| Self::should_ignore_path(&repo, repo_path, path));
-
-        if should_ignore {
-            debug!("Ignoring gitignored file event");
-            return false;
-        }
-
-        if !Self::is_relevant_change(event) {
-            debug!("Event not considered relevant: {:?}", event.kind);
-            return false;
-        }
-
-        true
+            if self.repo.is_none() {
+                self.repo = Repository::open(&self.root).ok();
+            }
+            let Some(repo) = &self.repo else {
+                return false;
+            };
+            match repo.status_should_ignore(relative) {
+                Ok(ignored) => !ignored,
+                Err(error) => {
+                    debug!(%error, "Could not check ignore rules");
+                    true
+                }
+            }
+        })
     }
 
     pub(super) fn is_relevant_change(event: &Event) -> bool {
-        let is_relevant = matches!(
+        matches!(
             event.kind,
             EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-        );
-
-        debug!(
-            "is_relevant_change: kind={:?}, relevant={}",
-            event.kind, is_relevant
-        );
-
-        is_relevant
+        )
     }
+}
 
-    fn is_git_internal(event: &Event) -> bool {
-        event
-            .paths
-            .iter()
-            .any(|path| path.components().any(|c| c.as_os_str() == ".git"))
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notify::event::{ModifyKind, RenameMode};
 
-    fn should_ignore_path(repo: &Repository, repo_path: &Path, file_path: &Path) -> bool {
-        let repo_path = Self::canonicalize_if_possible(repo_path);
-        let file_path = Self::canonicalize_if_possible(file_path);
-
-        let relative_path = match file_path.strip_prefix(&repo_path) {
-            Ok(p) => p,
-            Err(_) => {
-                debug!("Path {:?} is outside repo, ignoring", file_path);
-                return true;
-            }
+    #[test]
+    fn rename_checks_both_paths_and_refreshes_ignore_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        Repository::init(&root).unwrap();
+        let mut filter = EventFilter::new(root.clone());
+        let rename = |a: &str, b: &str| {
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+                .add_path(root.join(a))
+                .add_path(root.join(b))
         };
-
-        match repo.status_should_ignore(relative_path) {
-            Ok(ignored) => {
-                if ignored {
-                    debug!("Path {:?} is gitignored", relative_path);
-                }
-                ignored
-            }
-            Err(e) => {
-                debug!(
-                    "Error checking gitignore status for {:?}: {}",
-                    relative_path, e
-                );
-                false
-            }
-        }
-    }
-
-    fn canonicalize_if_possible(path: &Path) -> PathBuf {
-        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        assert!(
+            !filter.should_process_event(&Event::new(EventKind::Other).add_path(root.join("file")))
+        );
+        assert!(filter.repo.is_none());
+        std::fs::write(root.join(".gitignore"), "*.tmp\n").unwrap();
+        assert!(!filter.should_process_event(&rename("a.tmp", "b.tmp")));
+        assert!(filter.should_process_event(&rename("a.tmp", "file")));
+        assert!(filter.should_process_event(&rename("file", "b.tmp")));
+        std::fs::write(root.join(".gitignore"), "*.tmp\nfile\n").unwrap();
+        assert!(!filter.should_process_event(&rename("file", "b.tmp")));
     }
 }

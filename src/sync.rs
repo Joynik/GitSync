@@ -321,15 +321,24 @@ impl RepositorySynchronizer {
         Ok(branch_name.to_string())
     }
 
-    /// Get the sync state relative to the remote
+    fn remote_branch(&self, branch: &str) -> std::result::Result<git2::Branch<'_>, git2::Error> {
+        self.repo.find_branch(
+            &format!("{}/{}", self.config.remote_name, branch),
+            BranchType::Remote,
+        )
+    }
+
+    /// Compare against the same remote and branch used by fetch and push.
     pub fn get_sync_state(&self) -> Result<SyncState> {
+        if self.is_head_unborn()? {
+            return Ok(SyncState::NoUpstream);
+        }
         let branch_name = self.get_current_branch()?;
         let local_branch = self.repo.find_branch(&branch_name, BranchType::Local)?;
-
-        // Get the upstream branch
-        let upstream = match local_branch.upstream() {
-            Ok(upstream) => upstream,
-            Err(_) => return Ok(SyncState::NoUpstream),
+        let upstream = match self.remote_branch(&branch_name) {
+            Ok(branch) => branch,
+            Err(e) if e.code() == git2::ErrorCode::NotFound => return Ok(SyncState::NoUpstream),
+            Err(e) => return Err(e.into()),
         };
 
         // Get the OIDs for comparison
@@ -473,12 +482,11 @@ impl RepositorySynchronizer {
         self.fetch_branch(&current_branch)?;
 
         // If we're on a fallback branch and have a target branch, also fetch that
-        if self.config.conflict_branch {
-            if let Ok(target) = self.get_target_branch() {
-                if target != current_branch {
-                    // Ignore errors fetching target - it might not be necessary
-                    let _ = self.fetch_branch(&target);
-                }
+        if self.config.conflict_branch && self.is_on_fallback_branch()? {
+            let target = self.get_target_branch()?;
+            if target != current_branch {
+                // Never return to a stale target after a failed fetch.
+                self.fetch_branch(&target)?;
             }
         }
 
@@ -506,8 +514,7 @@ impl RepositorySynchronizer {
         info!("Performing fast-forward merge");
 
         let branch_name = self.get_current_branch()?;
-        let local_branch = self.repo.find_branch(&branch_name, BranchType::Local)?;
-        let upstream = local_branch.upstream()?;
+        let upstream = self.remote_branch(&branch_name)?;
 
         let upstream_oid = upstream
             .get()
@@ -520,7 +527,7 @@ impl RepositorySynchronizer {
         // auto-commits a revert of everything upstream added.
         let object = self.repo.find_object(upstream_oid, None)?;
         let mut checkout_builder = git2::build::CheckoutBuilder::new();
-        checkout_builder.force(); // Force update working directory files
+        checkout_builder.safe().overwrite_ignored(false);
         self.repo
             .checkout_tree(&object, Some(&mut checkout_builder))?;
 
@@ -541,7 +548,7 @@ impl RepositorySynchronizer {
 
         let branch_name = self.get_current_branch()?;
         let local_branch = self.repo.find_branch(&branch_name, BranchType::Local)?;
-        let upstream = local_branch.upstream()?;
+        let upstream = self.remote_branch(&branch_name)?;
 
         let upstream_commit = upstream.get().peel_to_commit()?;
         let local_commit = local_branch.get().peel_to_commit()?;
@@ -584,14 +591,6 @@ impl RepositorySynchronizer {
 
         // Finish the rebase
         rebase.finish(Some(&sig))?;
-
-        // Ensure working tree is properly updated after rebase
-        let head = self.repo.head()?;
-        let head_commit = head.peel_to_commit()?;
-        let mut checkout_builder = git2::build::CheckoutBuilder::new();
-        checkout_builder.force();
-        self.repo
-            .checkout_tree(head_commit.as_object(), Some(&mut checkout_builder))?;
 
         info!("Rebase completed successfully - working tree updated");
         Ok(())
@@ -638,35 +637,27 @@ impl RepositorySynchronizer {
 
     /// Detect the repository's default branch
     pub fn detect_default_branch(&self) -> Result<String> {
-        // Try to get the default branch from origin/HEAD
-        if let Ok(reference) = self.repo.find_reference("refs/remotes/origin/HEAD") {
-            if let Ok(resolved) = reference.resolve() {
-                if let Ok(name) = resolved.shorthand() {
-                    // name will be like "origin/main", extract just "main"
-                    if let Some(branch) = name.strip_prefix("origin/") {
-                        debug!("Detected default branch from origin/HEAD: {}", branch);
-                        return Ok(branch.to_string());
-                    }
-                }
+        let remote = &self.config.remote_name;
+        if let Ok(reference) = self
+            .repo
+            .find_reference(&format!("refs/remotes/{remote}/HEAD"))
+        {
+            if let Some(name) = reference
+                .symbolic_target()?
+                .and_then(|name| name.strip_prefix(&format!("refs/remotes/{remote}/")))
+            {
+                return Ok(name.to_string());
             }
         }
-
-        // Fallback: check if main or master exists
-        if self.repo.find_branch("main", BranchType::Local).is_ok()
-            || self.repo.find_reference("refs/remotes/origin/main").is_ok()
-        {
-            debug!("Falling back to 'main' as default branch");
-            return Ok("main".to_string());
+        for branch in ["main", "master"] {
+            if self.remote_branch(branch).is_ok() {
+                return Ok(branch.to_string());
+            }
         }
-
-        if self.repo.find_branch("master", BranchType::Local).is_ok()
-            || self
-                .repo
-                .find_reference("refs/remotes/origin/master")
-                .is_ok()
-        {
-            debug!("Falling back to 'master' as default branch");
-            return Ok("master".to_string());
+        for branch in ["main", "master"] {
+            if self.repo.find_branch(branch, BranchType::Local).is_ok() {
+                return Ok(branch.to_string());
+            }
         }
 
         // Last resort: use current branch
@@ -714,13 +705,6 @@ impl RepositorySynchronizer {
         // Checkout the new branch
         let refname = format!("refs/heads/{}", branch_name);
         self.repo.set_head(&refname)?;
-
-        // Update working directory
-        let mut checkout_builder = git2::build::CheckoutBuilder::new();
-        checkout_builder.force();
-        self.repo
-            .checkout_head(Some(&mut checkout_builder))
-            .map_err(|e| SyncError::Other(format!("Failed to checkout fallback branch: {}", e)))?;
 
         info!("Switched to fallback branch: {}", branch_name);
         Ok(branch_name)
@@ -854,34 +838,39 @@ impl RepositorySynchronizer {
         // Checkout target branch
         let target_ref = format!("refs/heads/{}", target_branch);
 
-        // First, make sure local target branch exists and is up to date
-        let remote_target_ref =
-            format!("refs/remotes/{}/{}", self.config.remote_name, target_branch);
-        let remote_target = self.repo.find_reference(&remote_target_ref)?;
-        let remote_target_oid = remote_target
-            .target()
-            .ok_or_else(|| SyncError::Other("Remote target has no OID".to_string()))?;
+        let local_target = match self.repo.find_reference(&target_ref) {
+            Ok(local) => {
+                let oid = local.peel_to_commit()?.id();
+                // A conflict normally leaves the original tip on the fallback branch.
+                if oid != target_oid
+                    && oid != current_oid
+                    && !self.repo.graph_descendant_of(target_oid, oid)?
+                    && !self.repo.graph_descendant_of(current_oid, oid)?
+                {
+                    return Err(SyncError::ManualInterventionRequired {
+                        reason: format!("Local {target_branch} has unpublished commits. Reconcile them before returning from {current_branch}"),
+                    });
+                }
+                Some((local, oid))
+            }
+            Err(e) if e.code() == git2::ErrorCode::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
 
-        // Update or create local target branch
-        if self.repo.find_reference(&target_ref).is_ok() {
-            // Update existing branch
-            self.repo.reference(
-                &target_ref,
-                remote_target_oid,
-                true,
-                "git-sync: updating target branch before return",
-            )?;
-        } else {
-            // Create local tracking branch
-            let remote_commit = self.repo.find_commit(remote_target_oid)?;
-            self.repo.branch(&target_branch, &remote_commit, false)?;
-        }
-
-        // Checkout target branch
-        self.repo.set_head(&target_ref)?;
+        // A checkout conflict must leave both branch tips intact.
+        let target_commit = self.repo.find_commit(target_oid)?;
         let mut checkout_builder = git2::build::CheckoutBuilder::new();
-        checkout_builder.force();
-        self.repo.checkout_head(Some(&mut checkout_builder))?;
+        checkout_builder.safe().overwrite_ignored(false);
+        self.repo
+            .checkout_tree(target_commit.as_object(), Some(&mut checkout_builder))?;
+        if let Some((mut local, oid)) = local_target {
+            if oid != target_oid {
+                local.set_target(target_oid, "git-sync: updating target branch before return")?;
+            }
+        } else {
+            self.repo.branch(&target_branch, &target_commit, false)?;
+        }
+        self.repo.set_head(&target_ref)?;
 
         if has_commits_to_rebase {
             info!(
@@ -913,8 +902,11 @@ impl RepositorySynchronizer {
             if !self.apply_rebase(&mut rebase, &sig)? {
                 warn!("Conflicts during rebase back to target, aborting");
                 // Switch back to fallback branch
+                self.repo.checkout_tree(
+                    fallback_reference.peel_to_commit()?.as_object(),
+                    Some(&mut checkout_builder),
+                )?;
                 self.repo.set_head(&fallback_ref)?;
-                self.repo.checkout_head(Some(&mut checkout_builder))?;
                 self.fallback_state.last_checked_target_oid = Some(target_oid);
                 return Ok(false);
             }
@@ -935,7 +927,6 @@ impl RepositorySynchronizer {
                 "git-sync: return to target branch",
             )?;
             self.repo.set_head(&target_ref)?;
-            self.repo.checkout_head(Some(&mut checkout_builder))?;
         }
 
         // Clear fallback state
@@ -1026,6 +1017,12 @@ impl RepositorySynchronizer {
         // Fetch from remote first (needed for both normal sync and return-to-target check)
         self.fetch()?;
 
+        // Save edits on their original branch before attempting any checkout.
+        if self.has_local_changes()? {
+            self.auto_commit()?;
+            self.fallback_state.last_checked_target_oid = None;
+        }
+
         // If we're on a fallback branch and conflict_branch is enabled,
         // try to return to the target branch
         if self.config.conflict_branch
@@ -1034,11 +1031,6 @@ impl RepositorySynchronizer {
         {
             // Successfully returned to target, update branch name for sync state check
             info!("Returned to target branch, continuing with normal sync");
-        }
-
-        // Auto-commit if there are local changes
-        if self.has_local_changes()? {
-            self.auto_commit()?;
         }
 
         // Get sync state and handle accordingly

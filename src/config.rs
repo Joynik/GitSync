@@ -235,11 +235,18 @@ impl ConfigLoader {
     pub fn load_for_repo(&self, repo_path: &Path) -> Result<RepositoryConfig> {
         let config = self.load()?;
 
-        // Find matching repository config
+        let canonical = repo_path.canonicalize().ok();
         let repo_config = config
             .repositories
             .into_iter()
-            .find(|r| r.path == repo_path)
+            .find(|r| {
+                r.path == repo_path
+                    || canonical.as_ref().is_some_and(|path| {
+                        r.path
+                            .canonicalize()
+                            .is_ok_and(|configured| configured == *path)
+                    })
+            })
             .unwrap_or_else(|| {
                 // Create default config for this repo
                 RepositoryConfig {

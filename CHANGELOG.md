@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.14.1 — 2026-12-12
+
+### Fixed
+
+- Preserve local edits and unpublished commits when returning from a fallback branch.
+- Stop fast-forward updates that would overwrite local untracked or ignored files.
+- Check fetch and push addresses against the configured URI before manual synchronization.
+- Reject `sync --dry-run` before changing files or publishing commits.
+- Allow the CLI to check and publish the first commit of an empty clone.
+- Use the selected remote consistently for comparison, updates and pushes.
+- Detect renames across ignore boundaries and reuse the repository handle between watch events.
+
 ## 0.14.0 — 2026-12-03
 
 ### Added

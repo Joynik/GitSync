@@ -426,3 +426,212 @@ fn rebase_skips_local_commit_already_applied_upstream() -> Result<()> {
 
     Ok(())
 }
+
+fn cli(setup: &TestRepoSetup) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gitsync"));
+    command
+        .env_remove("GIT_SYNC_DIRECTORY")
+        .env_remove("GIT_SYNC_REMOTE")
+        .arg("--config")
+        .arg(setup.local_path.parent().unwrap().join("config.toml"));
+    command
+}
+
+#[test]
+fn sync_rejects_dry_run_before_committing() -> Result<()> {
+    let setup = TestRepoSetup::new()?;
+    setup.commit_file("file", "initial", "initial")?;
+    setup.push()?;
+    let before = git_rev_parse(&setup.local_path, "HEAD")?;
+    std::fs::write(setup.local_path.join("file"), "edited")?;
+    let output = cli(&setup)
+        .arg(&setup.local_path)
+        .args(["sync", "--dry-run"])
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("--dry-run"));
+    assert_eq!(before, git_rev_parse(&setup.local_path, "HEAD")?);
+    assert_eq!(before, git_rev_parse(&setup.remote_path, "master")?);
+    Ok(())
+}
+
+#[test]
+fn cli_bootstraps_an_empty_clone() -> Result<()> {
+    let setup = TestRepoSetup::new()?;
+    std::fs::write(setup.local_path.join("file"), "first")?;
+    for args in [&["check"][..], &["sync", "--check-only"], &["sync"]] {
+        let output = cli(&setup).arg(&setup.local_path).args(args).output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(
+        git_rev_parse(&setup.local_path, "HEAD")?,
+        git_rev_parse(&setup.remote_path, "master")?
+    );
+    Ok(())
+}
+
+#[test]
+fn configured_sync_rejects_other_push_destination() -> Result<()> {
+    let setup = TestRepoSetup::new()?;
+    setup.commit_file("file", "initial", "initial")?;
+    setup.push()?;
+    let before = git_rev_parse(&setup.local_path, "HEAD")?;
+    std::fs::write(setup.local_path.join("file"), "edit")?;
+    std::fs::write(
+        setup.local_path.parent().unwrap().join("config.toml"),
+        format!(
+            "[[repositories]]\npath = {:?}\nuri = {:?}\n",
+            setup.local_path, setup.remote_path
+        ),
+    )?;
+    run_git_command(
+        &setup.local_path,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "/missing-other.git",
+        ],
+    )?;
+    for explicit in [true, false] {
+        let mut command = cli(&setup);
+        if explicit {
+            command.arg(setup.local_path.canonicalize()?);
+        }
+        let output = command.arg("sync").output()?;
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("TOML"),
+            "{output:?}"
+        );
+        assert_eq!(before, git_rev_parse(&setup.local_path, "HEAD")?);
+    }
+    Ok(())
+}
+
+#[test]
+fn selected_remote_controls_pull_and_push() -> Result<()> {
+    let setup = TestRepoSetup::new()?;
+    setup.commit_file("file", "initial", "initial")?;
+    setup.push()?;
+    let before = git_rev_parse(&setup.remote_path, "master")?;
+    let backup = setup.local_path.parent().unwrap().join("backup.git");
+    run_git_command(
+        &setup.local_path,
+        &["clone", "--bare", ".", backup.to_str().unwrap()],
+    )?;
+    run_git_command(
+        &setup.local_path,
+        &["remote", "add", "backup", backup.to_str().unwrap()],
+    )?;
+    let other = setup.create_second_clone("other")?;
+    setup.commit_file_in(&other, "file", "backup", "backup")?;
+    run_git_command(&other, &["push", backup.to_str().unwrap(), "master"])?;
+    let mut sync = RepositorySynchronizer::new(
+        &setup.local_path,
+        SyncConfig {
+            remote_name: "backup".into(),
+            ..Default::default()
+        },
+    )?;
+    sync.sync(false)?;
+    setup.assert_file_content("file", "backup")?;
+    setup.commit_file("file", "edit", "edit")?;
+    sync.sync(false)?;
+    assert_eq!(
+        git_rev_parse(&backup, "master")?,
+        git_rev_parse(&setup.local_path, "HEAD")?
+    );
+    assert_eq!(before, git_rev_parse(&setup.remote_path, "master")?);
+    Ok(())
+}
+
+#[test]
+fn fast_forward_preserves_untracked_files() -> Result<()> {
+    check_local_collision(false)
+}
+
+#[test]
+fn fast_forward_preserves_ignored_files() -> Result<()> {
+    check_local_collision(true)
+}
+
+fn check_local_collision(ignored: bool) -> Result<()> {
+    let setup = TestRepoSetup::new()?;
+    setup.commit_file("file", "initial", "initial")?;
+    setup.push()?;
+    let before = git_rev_parse(&setup.local_path, "HEAD")?;
+    let other = setup.create_second_clone("other")?;
+    setup.commit_file_in(&other, "new", "remote", "remote")?;
+    setup.push_from(&other)?;
+    if ignored {
+        std::fs::write(setup.local_path.join(".git/info/exclude"), "new\n")?;
+    }
+    std::fs::write(setup.local_path.join("new"), "mine")?;
+    let mut sync = RepositorySynchronizer::new(
+        &setup.local_path,
+        SyncConfig {
+            sync_new_files: false,
+            ..Default::default()
+        },
+    )?;
+    assert!(sync.sync(false).is_err());
+    setup.assert_file_content("new", "mine")?;
+    assert_eq!(before, git_rev_parse(&setup.local_path, "HEAD")?);
+    Ok(())
+}
+
+fn fallback_setup() -> Result<(TestRepoSetup, RepositorySynchronizer)> {
+    let setup = TestRepoSetup::new()?;
+    setup.commit_file("file", "initial", "initial")?;
+    setup.push()?;
+    setup.create_branch("git-sync/test")?;
+    run_git_command(
+        &setup.local_path,
+        &["push", "-u", "origin", "git-sync/test"],
+    )?;
+    let sync = RepositorySynchronizer::new(
+        &setup.local_path,
+        SyncConfig {
+            conflict_branch: true,
+            target_branch: Some("master".into()),
+            ..Default::default()
+        },
+    )?;
+    Ok((setup, sync))
+}
+
+#[test]
+fn fallback_return_keeps_worktree_edits() -> Result<()> {
+    let (setup, mut sync) = fallback_setup()?;
+    std::fs::write(setup.local_path.join("file"), "edited")?;
+    sync.sync(false)?;
+    assert_eq!(setup.get_current_branch()?, "master");
+    setup.assert_file_content("file", "edited")?;
+    assert_eq!(
+        git_rev_parse(&setup.local_path, "HEAD")?,
+        git_rev_parse(&setup.remote_path, "master")?
+    );
+    Ok(())
+}
+
+#[test]
+fn fallback_return_preserves_independent_local_history() -> Result<()> {
+    let (setup, mut sync) = fallback_setup()?;
+    setup.checkout_branch("master")?;
+    setup.commit_file("private", "local", "unpublished")?;
+    let before = git_rev_parse(&setup.local_path, "master")?;
+    setup.checkout_branch("git-sync/test")?;
+    assert!(matches!(
+        sync.sync(false),
+        Err(SyncError::ManualInterventionRequired { .. })
+    ));
+    assert_eq!(setup.get_current_branch()?, "git-sync/test");
+    assert_eq!(before, git_rev_parse(&setup.local_path, "master")?);
+    Ok(())
+}

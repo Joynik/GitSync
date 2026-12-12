@@ -96,8 +96,12 @@ pub fn prepare(path: &Path, uri: &str, create: bool) -> Result<()> {
 }
 
 pub fn verify_origin(path: &Path, uri: &str) -> Result<()> {
-    let fetch = checked(git(path).args(["remote", "get-url", "--all", "origin"]))?;
-    let push = checked(git(path).args(["remote", "get-url", "--push", "--all", "origin"]))?;
+    verify_remote(path, "origin", uri)
+}
+
+pub fn verify_remote(path: &Path, remote: &str, uri: &str) -> Result<()> {
+    let fetch = checked(git(path).args(["remote", "get-url", "--all", "--", remote]))?;
+    let push = checked(git(path).args(["remote", "get-url", "--push", "--all", "--", remote]))?;
     for addresses in [&fetch, &push] {
         let mut lines = addresses.lines();
         if !lines
@@ -105,7 +109,7 @@ pub fn verify_origin(path: &Path, uri: &str) -> Result<()> {
             .is_some_and(|address| same_repository(address, uri))
             || lines.next().is_some()
         {
-            bail!("origin does not point exclusively at the TOML address. Check git remote -v");
+            bail!("{remote} does not point exclusively at the TOML address. Check git remote -v");
         }
     }
     Ok(())

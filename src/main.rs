@@ -170,6 +170,11 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    if cli.dry_run && !matches!(cli.command, None | Some(Commands::Watch { .. })) {
+        anyhow::bail!(
+            "--dry-run is only supported in watch mode. Use sync --check-only to check readiness"
+        );
+    }
     // Handle init command first (doesn't need repo)
     if let Some(Commands::Init { force }) = &cli.command {
         let config_path = gitsync::config::default_config_path()?;
@@ -311,6 +316,10 @@ async fn run_for_single_repo(cli: &Cli, loader: &ConfigLoader, repo_path: PathBu
         cli.remote.clone(), // CLI override for remote
     )?;
 
+    if let Some(uri) = repo_config.uri.as_deref() {
+        gitsync::provision::verify_remote(&repo_path, &sync_config.remote_name, uri)?;
+    }
+
     match &cli.command {
         Some(Commands::Check) => run_check(&repo_path, sync_config).await,
         None => {
@@ -441,43 +450,10 @@ async fn run_for_configured_repositories(cli: &Cli, loader: &ConfigLoader) -> Re
         repo_paths.len()
     );
 
-    match &cli.command {
-        Some(Commands::Check) => {
-            for repo_path in &repo_paths {
-                info!("Working with repository: {}", repo_path.display());
-                let sync_config =
-                    loader.to_sync_config(repo_path, cli.new_files, cli.remote.clone())?;
-                let repo_config = loader.load_for_repo(repo_path)?;
-                ensure_repository_exists(repo_path, repo_config.uri.as_deref())?;
-                run_check(repo_path, sync_config).await?;
-            }
-            Ok(())
-        }
-        Some(Commands::Sync { check_only }) => {
-            for repo_path in &repo_paths {
-                info!("Working with repository: {}", repo_path.display());
-                let sync_config =
-                    loader.to_sync_config(repo_path, cli.new_files, cli.remote.clone())?;
-                let repo_config = loader.load_for_repo(repo_path)?;
-                ensure_repository_exists(repo_path, repo_config.uri.as_deref())?;
-                if *check_only {
-                    run_check(repo_path, sync_config).await?;
-                } else {
-                    run_sync(repo_path, sync_config).await?;
-                }
-            }
-            Ok(())
-        }
-        None
-        | Some(
-            Commands::Watch { .. }
-            | Commands::Init { .. }
-            | Commands::Version
-            | Commands::Status { .. },
-        ) => {
-            unreachable!("handled before running one-shot commands")
-        }
+    for path in repo_paths {
+        run_for_single_repo(cli, loader, path).await?;
     }
+    Ok(())
 }
 
 fn print_version() -> Result<()> {
@@ -598,7 +574,7 @@ fn ensure_repository_exists(repo_path: &Path, configured_uri: Option<&str>) -> R
         }
     };
 
-    info!("Cloning repository from {} to {:?}", repo_url, repo_path);
+    info!("Cloning repository to {:?}", repo_path);
 
     // Create parent directory if needed
     if let Some(parent) = repo_path.parent() {
@@ -607,7 +583,7 @@ fn ensure_repository_exists(repo_path: &Path, configured_uri: Option<&str>) -> R
 
     // Clone the repository using git command
     let output = std::process::Command::new("git")
-        .arg("clone")
+        .args(["clone", "--"])
         .arg(&repo_url)
         .arg(repo_path)
         .output()?;

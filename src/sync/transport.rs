@@ -163,9 +163,10 @@ impl GitTransport for CommandGitTransport {
     fn fetch_branch(&self, repo_path: &Path, remote: &str, branch: &str) -> Result<()> {
         let output = Command::new("git")
             .env("GIT_TERMINAL_PROMPT", "0")
-            .arg("fetch")
-            .arg(remote)
-            .arg(branch)
+            .args(["fetch", "--", remote])
+            .arg(format!(
+                "+refs/heads/{branch}:refs/remotes/{remote}/{branch}"
+            ))
             .current_dir(repo_path)
             .output()
             .map_err(|e| SyncError::Other(format!("Failed to run git fetch: {}", e)))?;

@@ -322,16 +322,19 @@ impl WatchControl {
 
 /// Event handler for file system changes
 struct FileEventHandler {
-    repo_path: PathBuf,
+    filter: EventFilter,
     tx: mpsc::Sender<Event>,
 }
 
 impl FileEventHandler {
     fn new(repo_path: PathBuf, tx: mpsc::Sender<Event>) -> Self {
-        Self { repo_path, tx }
+        Self {
+            filter: EventFilter::new(repo_path),
+            tx,
+        }
     }
 
-    fn handle_event(&self, res: std::result::Result<Event, notify::Error>) {
+    fn handle_event(&mut self, res: std::result::Result<Event, notify::Error>) {
         let event = match res {
             Ok(event) => event,
             Err(e) => {
@@ -342,20 +345,16 @@ impl FileEventHandler {
 
         debug!("Raw file event received: {:?}", event);
 
-        if !self.should_process_event(&event) {
+        if !self.filter.should_process_event(&event) {
             return;
         }
 
         debug!("Event is relevant, sending to channel");
-        if let Err(e) = self.tx.blocking_send(event.clone()) {
+        if let Err(e) = self.tx.blocking_send(event) {
             error!("Failed to send event to channel: {}", e);
         } else {
-            debug!("Event sent successfully: {:?}", event.kind);
+            debug!("Event sent successfully");
         }
-    }
-
-    fn should_process_event(&self, event: &Event) -> bool {
-        EventFilter::should_process_event(&self.repo_path, event)
     }
 }
 
@@ -482,7 +481,7 @@ impl WatchManager {
     /// Setup the file system watcher
     fn setup_watcher(&self, tx: mpsc::Sender<Event>) -> Result<RecommendedWatcher> {
         let repo_path_clone = PathBuf::from(&self.repo_path);
-        let handler = FileEventHandler::new(repo_path_clone, tx);
+        let mut handler = FileEventHandler::new(repo_path_clone, tx);
 
         let mut watcher =
             RecommendedWatcher::new(move |res| handler.handle_event(res), Config::default())?;
@@ -502,9 +501,6 @@ impl WatchManager {
 
     fn resolved_watch_paths(&self) -> Result<Vec<PathBuf>> {
         let repo_path = PathBuf::from(&self.repo_path);
-        if self.watch_config.watch_paths.is_empty() {
-            return Ok(vec![repo_path]);
-        }
 
         let canonical_repo = repo_path.canonicalize().map_err(|error| {
             SyncError::WatchError(format!(
@@ -512,6 +508,9 @@ impl WatchManager {
                 repo_path.display()
             ))
         })?;
+        if self.watch_config.watch_paths.is_empty() {
+            return Ok(vec![canonical_repo]);
+        }
         let mut resolved = Vec::with_capacity(self.watch_config.watch_paths.len());
 
         for configured_path in &self.watch_config.watch_paths {
