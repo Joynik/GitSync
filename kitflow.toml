@@ -1,6 +1,6 @@
 schema = 1
 migrated_box_version = 1
-box_version = 14
+box_version = 17
 
 [selection]
 components = ["rust", "cargo-machete", "rumdl", "rust-tests", "env-example", "agents"]
@@ -76,7 +76,7 @@ once = false
 path = "TOOLS.md"
 kind = "file"
 key = ""
-sha256 = "f8d4405667e0dda149ff3c4b36d764a0d963eef33d008b2cd62156407e164a04"
+sha256 = "d421eca3dc75c45363a5076c2e131c9679046d8ea164931854449beda66c96e3"
 once = false
 
 [state.artifacts."defaults.base"]
@@ -104,7 +104,7 @@ once = false
 path = "mise.toml"
 kind = "task"
 key = "env:local"
-sha256 = "bb3be6a1ff16beca762a86612a74a11adb3dd66e084c7b791cdc776c2b97a7e7"
+sha256 = "46509294b82e9762977c7d7a408703e144b4306e542e2de4404672fb54c0e070"
 once = false
 
 [state.artifacts."task.check"]
