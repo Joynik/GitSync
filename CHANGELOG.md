@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.15.1 — 2026-12-17
+
+### Fixed
+
+- Restore macOS builds across SDK versions by using async notification delegate methods.
+
 ## 0.15.0 — 2026-12-17
 
 ### Added
