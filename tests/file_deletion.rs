@@ -1,8 +1,8 @@
 mod common;
 
 use anyhow::Result;
-use common::TestRepoSetup;
-use gitsync::{RepositorySynchronizer, SyncConfig};
+use common::{run_git_command, TestRepoSetup};
+use gitsync::{RepositorySynchronizer, SyncConfig, SyncError};
 use std::fs;
 
 #[test]
@@ -36,26 +36,13 @@ fn handle_file_deleted_remotely() -> Result<()> {
     };
 
     let mut sync = RepositorySynchronizer::new_with_detected_branch(&setup.local_path, config)?;
-    let _result = sync.sync(false);
-
-    // File should exist (local changes preserved) or not (remote deletion wins)
-    // Both are valid resolutions
+    let before = setup.tips()?;
+    let outcome = sync.sync(false);
+    assert!(
+        matches!(outcome, Err(SyncError::ManualInterventionRequired { .. })),
+        "unexpected result {outcome:?}"
+    );
+    setup.assert_conflict_preserved(before, "delete.txt", b"Modified locally\n")?;
     setup.assert_file_content("keep.txt", "Keep this\n")?;
-
-    Ok(())
-}
-
-// Helper function for running git commands
-fn run_git_command(cwd: &std::path::Path, args: &[&str]) -> Result<()> {
-    let output = std::process::Command::new("git")
-        .current_dir(cwd)
-        .args(args)
-        .output()?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("Git command failed: git {} - {}", args.join(" "), stderr);
-    }
-
     Ok(())
 }

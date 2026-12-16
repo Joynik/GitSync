@@ -1,9 +1,8 @@
 mod common;
 
-use anyhow::Result;
-use common::{abort_watch_task, TestRepoSetup};
-use gitsync::{watch_with_periodic_sync, SyncConfig, WatchConfig};
-use std::time::Duration;
+use anyhow::{Context, Result};
+use common::{TestRepoSetup, Watch};
+use gitsync::{SyncConfig, WatchConfig};
 
 #[tokio::test]
 async fn periodic_sync_works() -> Result<()> {
@@ -36,19 +35,7 @@ async fn periodic_sync_works() -> Result<()> {
         ..Default::default()
     };
 
-    let local_path = setup.local_path.clone();
-    let watch_handle = tokio::spawn(async move {
-        watch_with_periodic_sync(
-            &local_path,
-            sync_config,
-            watch_config,
-            Some(1000), // Periodic sync every 1 second
-        )
-        .await
-    });
-
-    // Give watcher time to start
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let watch = Watch::start(&setup, sync_config, watch_config, Some(1000)).await?;
 
     // Make a change in the second clone and push
     setup.commit_file_in(
@@ -59,13 +46,23 @@ async fn periodic_sync_works() -> Result<()> {
     )?;
     setup.push_from(&second_clone)?;
 
-    // Wait for periodic sync to pull the change
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // A file can appear before checkout finishes writing it. The local branch
+    // advances only after checkout, so wait for the exact commit we pushed.
+    let expected = git2::Repository::open(&second_clone)?.refname_to_id("HEAD")?;
+    let local = git2::Repository::open(&setup.local_path)?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while local.refname_to_id("refs/heads/master")? != expected {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        Result::<()>::Ok(())
+    })
+    .await
+    .with_context(|| format!("Periodic sync did not advance master to {expected}"))??;
 
     // Verify the change was pulled
     setup.assert_file_content("remote_change.txt", "From remote\n")?;
 
-    abort_watch_task(watch_handle).await;
+    watch.stop().await;
 
     Ok(())
 }

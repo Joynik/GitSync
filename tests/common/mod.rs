@@ -44,6 +44,7 @@ impl TestRepoSetup {
         )?;
 
         // Configure local repository
+        configure_clone(&local_path)?;
         run_git_command(&local_path, &["config", "user.email", "test@example.com"])?;
         run_git_command(&local_path, &["config", "user.name", "Test User"])?;
 
@@ -67,6 +68,7 @@ impl TestRepoSetup {
         )?;
 
         // Configure the second clone
+        configure_clone(&second_path)?;
         run_git_command(&second_path, &["config", "user.email", "test2@example.com"])?;
         run_git_command(&second_path, &["config", "user.name", "Test User 2"])?;
 
@@ -173,8 +175,14 @@ impl TestRepoSetup {
 }
 
 /// Helper function to run git commands
-fn run_git_command(cwd: &Path, args: &[&str]) -> Result<()> {
-    let output = Command::new("git").current_dir(cwd).args(args).output()?;
+pub fn run_git_command(cwd: &Path, args: &[&str]) -> Result<()> {
+    let output = Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .current_dir(cwd)
+        .args(args)
+        .output()?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -214,11 +222,117 @@ pub fn create_gitignore(repo_path: &Path, patterns: &[&str]) -> Result<()> {
 }
 
 #[allow(dead_code)]
-pub async fn abort_watch_task<T>(handle: JoinHandle<T>) {
-    handle.abort();
-    match handle.await {
-        Err(err) if err.is_cancelled() => {}
-        Err(err) => panic!("watch task failed to join cleanly: {err}"),
-        Ok(_) => panic!("watch task exited before cancellation"),
+impl TestRepoSetup {
+    pub async fn wait_for_push(&self, observer: &Path) -> Result<()> {
+        let previous = git2::Repository::open(observer)?.refname_to_id("HEAD")?;
+        let remote = git2::Repository::open_bare(&self.remote_path)?;
+        // A detached HEAD delays retries by five seconds. Keep the original
+        // six-second bound, and observe the actual ref update before pulling.
+        tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            while remote.refname_to_id("refs/heads/master")? == previous {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            Result::<()>::Ok(())
+        })
+        .await??;
+        self.pull_in(observer)
+    }
+
+    pub fn tips(&self) -> Result<(git2::Oid, git2::Oid)> {
+        let local = git2::Repository::open(&self.local_path)?;
+        let remote = git2::Repository::open_bare(&self.remote_path)?;
+        Ok((
+            local.refname_to_id("refs/heads/master")?,
+            remote.refname_to_id("refs/heads/master")?,
+        ))
+    }
+
+    pub fn assert_conflict_preserved(
+        &self,
+        before: (git2::Oid, git2::Oid),
+        file: &str,
+        bytes: &[u8],
+    ) -> Result<()> {
+        assert_eq!(self.tips()?, before);
+        assert_eq!(self.get_current_branch()?, "master");
+        assert_eq!(fs::read(self.local_path.join(file))?, bytes);
+        let repo = git2::Repository::open(&self.local_path)?;
+        assert_eq!(repo.state(), git2::RepositoryState::Clean);
+        assert!(repo.statuses(None)?.is_empty());
+        Ok(())
+    }
+}
+
+fn configure_clone(path: &Path) -> Result<()> {
+    for (key, value) in [
+        ("commit.gpgSign", "false"),
+        ("core.hooksPath", ".git/hooks"),
+        ("core.excludesFile", "/dev/null"),
+        ("core.autocrlf", "false"),
+        ("pull.rebase", "false"),
+    ] {
+        run_git_command(path, &["config", key, value])?;
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub struct Watch {
+    task: JoinHandle<gitsync::Result<()>>,
+    log: tempfile::NamedTempFile,
+}
+
+#[allow(dead_code)]
+impl Watch {
+    pub async fn start(
+        setup: &TestRepoSetup,
+        sync: gitsync::SyncConfig,
+        watch: gitsync::WatchConfig,
+        interval: Option<u64>,
+    ) -> Result<Self> {
+        use tracing::instrument::WithSubscriber;
+        let log = tempfile::NamedTempFile::new()?;
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(log.reopen()?)
+            .finish();
+        let task = tokio::spawn(
+            gitsync::watch_with_periodic_sync(setup.local_path.clone(), sync, watch, interval)
+                .with_subscriber(subscriber),
+        );
+        let handle = Self { task, log };
+        handle.wait_for("Watching for changes").await?;
+        Ok(handle)
+    }
+
+    pub async fn wait_for(&self, event: &str) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let log = fs::read_to_string(self.log.path())?;
+            anyhow::ensure!(!self.task.is_finished(), "watch exited: {log}");
+            if log.contains(event) {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "missing {event}: {log}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    pub async fn stop(mut self) {
+        self.task.abort();
+        match (&mut self.task).await {
+            Err(err) if err.is_cancelled() => {}
+            result => panic!("unexpected watch exit: {result:?}"),
+        }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }

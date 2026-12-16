@@ -271,10 +271,7 @@ mod tests {
     use super::{CommandGitTransport, CommitOutcome, GitTransport};
     use crate::error::SyncError;
     use std::process::Command;
-    use std::sync::{Mutex, OnceLock};
     use tempfile::tempdir;
-
-    static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
     #[test]
     fn classifies_missing_remote_ref_errors() {
@@ -336,10 +333,28 @@ mod tests {
 
     #[test]
     fn commit_retries_with_fallback_identity_when_git_identity_missing() {
-        let _guard = ENV_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .expect("acquire environment mutation lock");
+        // Only the child process runs with a missing identity. Other tests
+        // in the parent may be reading the environment concurrently.
+        if std::env::var_os("GITSYNC_TEST_IDENTITY_CHILD").is_none() {
+            let home = tempdir().unwrap();
+            let name = std::thread::current().name().unwrap().to_owned();
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--format", "pretty"])
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("HOME", home.path())
+                .env("USER", "Test User")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GITSYNC_TEST_IDENTITY_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "{child:?}"
+            );
+            return;
+        }
 
         let temp = tempdir().expect("create tempdir");
         let repo_path = temp.path().join("repo");
@@ -354,28 +369,8 @@ mod tests {
         std::fs::write(repo_path.join("file.txt"), "hello\n").expect("write test file");
         run_git(&repo_path, &["add", "file.txt"]);
 
-        let old_home = std::env::var("HOME").ok();
-        let old_xdg_config_home = std::env::var("XDG_CONFIG_HOME").ok();
-        let old_git_config_global = std::env::var("GIT_CONFIG_GLOBAL").ok();
-        let old_git_config_nosystem = std::env::var("GIT_CONFIG_NOSYSTEM").ok();
-        let old_author_name = std::env::var("GIT_AUTHOR_NAME").ok();
-        let old_author_email = std::env::var("GIT_AUTHOR_EMAIL").ok();
-        let old_committer_name = std::env::var("GIT_COMMITTER_NAME").ok();
-        let old_committer_email = std::env::var("GIT_COMMITTER_EMAIL").ok();
-
-        let no_config_home = temp.path().join("empty-home");
-        std::fs::create_dir(&no_config_home).expect("create empty HOME");
-        std::env::set_var("HOME", &no_config_home);
-        std::env::set_var("XDG_CONFIG_HOME", &no_config_home);
-        std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
-        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
-        std::env::remove_var("GIT_AUTHOR_NAME");
-        std::env::remove_var("GIT_AUTHOR_EMAIL");
-        std::env::remove_var("GIT_COMMITTER_NAME");
-        std::env::remove_var("GIT_COMMITTER_EMAIL");
-
         let transport = CommandGitTransport;
-        let expected_identity = CommandGitTransport::fallback_commit_identity();
+
         let result = transport
             .commit(&repo_path, "auto commit message", false)
             .expect("commit should succeed with fallback identity");
@@ -390,17 +385,14 @@ mod tests {
         let observed = String::from_utf8_lossy(&log_out.stdout).trim().to_string();
         assert_eq!(
             observed,
-            format!("{}|{}", expected_identity.0, expected_identity.1)
+            format!(
+                "gitsync|test-user@{}",
+                hostname::get()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+            )
         );
-
-        restore_env("HOME", old_home);
-        restore_env("XDG_CONFIG_HOME", old_xdg_config_home);
-        restore_env("GIT_CONFIG_GLOBAL", old_git_config_global);
-        restore_env("GIT_CONFIG_NOSYSTEM", old_git_config_nosystem);
-        restore_env("GIT_AUTHOR_NAME", old_author_name);
-        restore_env("GIT_AUTHOR_EMAIL", old_author_email);
-        restore_env("GIT_COMMITTER_NAME", old_committer_name);
-        restore_env("GIT_COMMITTER_EMAIL", old_committer_email);
     }
 
     fn run_git(cwd: &std::path::Path, args: &[&str]) {
@@ -415,13 +407,5 @@ mod tests {
             args.join(" "),
             String::from_utf8_lossy(&output.stderr)
         );
-    }
-
-    fn restore_env(name: &str, value: Option<String>) {
-        if let Some(v) = value {
-            std::env::set_var(name, v);
-        } else {
-            std::env::remove_var(name);
-        }
     }
 }

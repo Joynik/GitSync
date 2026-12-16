@@ -41,6 +41,7 @@ fn failing_pre_commit_hook_blocks_sync_when_skip_hooks_is_false() -> Result<()> 
 
     let mut synchronizer =
         RepositorySynchronizer::new_with_detected_branch(&setup.local_path, sync_config(false))?;
+    let before = setup.tips()?;
     let result = synchronizer.sync(false);
 
     assert!(
@@ -48,6 +49,8 @@ fn failing_pre_commit_hook_blocks_sync_when_skip_hooks_is_false() -> Result<()> 
         "Expected hook rejection when skip_hooks=false, got: {result:?}"
     );
 
+    assert_eq!(setup.tips()?, before);
+    setup.assert_file_content("tracked.txt", "v2\n")?;
     Ok(())
 }
 

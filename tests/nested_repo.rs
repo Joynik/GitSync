@@ -1,25 +1,9 @@
 mod common;
 
 use anyhow::Result;
-use common::TestRepoSetup;
+use common::{run_git_command, TestRepoSetup};
 use gitsync::{RepositorySynchronizer, SyncConfig};
 use std::fs;
-use std::path::Path;
-use std::process::Command;
-
-fn run_git_command(cwd: &Path, args: &[&str]) -> Result<()> {
-    let output = Command::new("git").current_dir(cwd).args(args).output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!(
-            "Git command failed: git {} in {:?}\nError: {}",
-            args.join(" "),
-            cwd,
-            stderr
-        );
-    }
-    Ok(())
-}
 
 #[test]
 fn nested_git_repo_directory_does_not_break_auto_commit() -> Result<()> {

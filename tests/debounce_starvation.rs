@@ -1,15 +1,13 @@
 mod common;
 
 use anyhow::Result;
-use common::{abort_watch_task, TestRepoSetup};
-use gitsync::{watch_with_periodic_sync, SyncConfig, WatchConfig};
+use common::{TestRepoSetup, Watch};
+use gitsync::{SyncConfig, WatchConfig};
 use std::fs;
-use std::path::Path;
 use std::time::{Duration, Instant};
-use tokio::time::timeout;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn continuous_changes_starve_debounce() -> Result<()> {
+async fn continuous_changes_do_not_starve_debounce() -> Result<()> {
     // Set up repositories
     let setup = TestRepoSetup::new()?;
 
@@ -39,15 +37,7 @@ async fn continuous_changes_starve_debounce() -> Result<()> {
         ..Default::default()
     };
 
-    let local_path = setup.local_path.clone();
-    let watch_handle = tokio::spawn(async move {
-        // Use periodic sync (the default in the CLI) to ensure progress even if
-        // filesystem events are delayed under heavy system load.
-        watch_with_periodic_sync(&local_path, sync_config, watch_config, Some(200)).await
-    });
-
-    // Give watcher time to start
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let watch = Watch::start(&setup, sync_config, watch_config, None).await?;
 
     // Continuously modify a file faster than the debounce window.
     // While changes are continuous, we should still make progress (no starvation).
@@ -64,29 +54,14 @@ async fn continuous_changes_starve_debounce() -> Result<()> {
         }
     });
 
-    // Give the writer a head start so we're clearly in the "continuous changes" phase.
-    tokio::time::sleep(Duration::from_millis(800)).await;
-
-    // Wait (bounded) for the remote observer clone to see the file while writes are ongoing.
-    timeout(Duration::from_secs(8), async {
-        loop {
-            setup.pull_in(&second_clone)?;
-            if Path::new(&second_clone).join("burst.txt").exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        Result::<()>::Ok(())
-    })
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!("Timed out waiting for burst.txt to be synced during continuous changes")
-    })??;
-
-    // Ensure the writer task completed successfully.
+    setup.wait_for_push(&second_clone).await?;
+    let observed = fs::read_to_string(second_clone.join("burst.txt"))?;
+    assert!(observed.starts_with("tick at "));
+    assert!(
+        !writer.is_finished(),
+        "sync did not progress during the burst"
+    );
     writer.await??;
-
-    abort_watch_task(watch_handle).await;
-
+    watch.stop().await;
     Ok(())
 }

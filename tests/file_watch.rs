@@ -1,11 +1,9 @@
 mod common;
 
 use anyhow::Result;
-use common::{abort_watch_task, TestRepoSetup};
-use gitsync::{watch_with_periodic_sync, SyncConfig, WatchConfig};
+use common::{TestRepoSetup, Watch};
+use gitsync::{SyncConfig, WatchConfig};
 use std::fs;
-use std::path::Path;
-use std::time::Duration;
 
 #[tokio::test]
 async fn file_changes_trigger_sync() -> Result<()> {
@@ -38,19 +36,7 @@ async fn file_changes_trigger_sync() -> Result<()> {
         ..Default::default()
     };
 
-    let local_path = setup.local_path.clone();
-    let watch_handle = tokio::spawn(async move {
-        watch_with_periodic_sync(
-            &local_path,
-            sync_config,
-            watch_config,
-            None, // No periodic sync
-        )
-        .await
-    });
-
-    // Give watcher time to start
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let watch = Watch::start(&setup, sync_config, watch_config, None).await?;
 
     // Create a new file
     fs::write(
@@ -58,36 +44,10 @@ async fn file_changes_trigger_sync() -> Result<()> {
         "Content added during watch\n",
     )?;
 
-    wait_for_file_in_clone(
-        &setup,
-        &second_clone,
-        "newfile.txt",
-        "Content added during watch\n",
-    )
-    .await?;
+    setup.wait_for_push(&second_clone).await?;
+    setup.assert_file_content_in(&second_clone, "newfile.txt", "Content added during watch\n")?;
 
-    abort_watch_task(watch_handle).await;
+    watch.stop().await;
 
     Ok(())
-}
-
-async fn wait_for_file_in_clone(
-    setup: &TestRepoSetup,
-    clone_path: &Path,
-    filename: &str,
-    expected: &str,
-) -> Result<()> {
-    for _ in 0..50 {
-        let _ = setup.pull_in(clone_path);
-
-        match fs::read_to_string(clone_path.join(filename)) {
-            Ok(content) if content == expected => return Ok(()),
-            Ok(_) | Err(_) => {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        }
-    }
-
-    setup.pull_in(clone_path)?;
-    setup.assert_file_content_in(clone_path, filename, expected)
 }

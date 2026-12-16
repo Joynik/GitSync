@@ -1,13 +1,10 @@
 mod common;
 
 use anyhow::Result;
-use common::{abort_watch_task, TestRepoSetup};
-use gitsync::{watch_with_periodic_sync, SyncConfig, WatchConfig};
+use common::{TestRepoSetup, Watch};
+use gitsync::{SyncConfig, WatchConfig};
 use std::fs;
-use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
-use tokio::time::timeout;
 
 #[tokio::test]
 async fn retryable_initial_sync_error_keeps_watch_running() -> Result<()> {
@@ -38,19 +35,9 @@ async fn retryable_initial_sync_error_keeps_watch_running() -> Result<()> {
         ..Default::default()
     };
 
-    let local_path = setup.local_path.clone();
-    let mut watch_handle = tokio::spawn(async move {
-        watch_with_periodic_sync(&local_path, sync_config, watch_config, None).await
-    });
-
-    assert!(
-        timeout(Duration::from_secs(1), &mut watch_handle)
-            .await
-            .is_err(),
-        "watch mode exited after a retryable initial sync failure"
-    );
-
-    abort_watch_task(watch_handle).await;
+    let watch = Watch::start(&setup, sync_config, watch_config, None).await?;
+    watch.wait_for("Sync failed: detached HEAD").await?;
+    watch.stop().await;
     Ok(())
 }
 
@@ -92,20 +79,13 @@ async fn sync_stuck_after_error_during_watch() -> Result<()> {
         ..Default::default()
     };
 
-    let local_path = setup.local_path.clone();
-    let watch_handle = tokio::spawn(async move {
-        watch_with_periodic_sync(&local_path, sync_config, watch_config, None).await
-    });
-
-    // Give watcher time to start
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let watch = Watch::start(&setup, sync_config, watch_config, None).await?;
 
     // Create a file to trigger sync
     let fname = "deadlock.txt";
     fs::write(setup.local_path.join(fname), "content\n")?;
 
-    // Wait long enough for the failing sync attempt to occur
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    watch.wait_for("Sync failed: detached HEAD").await?;
 
     // Repair repo state (reattach to master) so future syncs should be allowed
     let status = Command::new("git")
@@ -117,43 +97,9 @@ async fn sync_stuck_after_error_during_watch() -> Result<()> {
     // Nudge the watcher with another change after repair to ensure pending
     std::fs::write(setup.local_path.join(fname), "content2\n")?;
 
-    // Poll for sync completion with a reasonable timeout
-    let mut synced = false;
-    for _ in 0..30 {
-        // ~6s total
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let _ = setup.pull_in(&second_clone); // ignore transient failures
-        if Path::new(&second_clone).join(fname).exists() {
-            synced = true;
-            break;
-        }
-    }
-    if !synced {
-        // Print some debugging info to help diagnose
-        let status_out = std::process::Command::new("git")
-            .current_dir(&setup.local_path)
-            .args(["status", "--porcelain"])
-            .output()?;
-        println!(
-            "LOCAL status:\n{}",
-            String::from_utf8_lossy(&status_out.stdout)
-        );
-        let log_out = std::process::Command::new("git")
-            .current_dir(&setup.local_path)
-            .args(["--no-pager", "log", "--oneline", "-n", "5"])
-            .output()?;
-        println!("LOCAL log:\n{}", String::from_utf8_lossy(&log_out.stdout));
-        let ls_out = std::process::Command::new("ls")
-            .current_dir(&setup.local_path)
-            .arg("-la")
-            .output()?;
-        println!("LOCAL ls:\n{}", String::from_utf8_lossy(&ls_out.stdout));
-    }
-    assert!(
-        synced,
-        "File was not synced after repairing repo state; likely stuck syncing"
-    );
+    setup.wait_for_push(&second_clone).await?;
+    setup.assert_file_content_in(&second_clone, fname, "content2\n")?;
 
-    abort_watch_task(watch_handle).await;
+    watch.stop().await;
     Ok(())
 }

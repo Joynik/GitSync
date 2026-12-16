@@ -1,18 +1,9 @@
 mod common;
 
 use anyhow::Result;
-use common::TestRepoSetup;
+use common::{run_git_command, TestRepoSetup};
 use gitsync::{RepositoryState, RepositorySynchronizer, SyncConfig, SyncError};
 use std::process::Command;
-
-fn run_git_command(cwd: &std::path::Path, args: &[&str]) -> Result<()> {
-    let output = Command::new("git").current_dir(cwd).args(args).output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("Git command failed: git {} - {}", args.join(" "), stderr);
-    }
-    Ok(())
-}
 
 #[test]
 fn staged_changes_should_be_auto_committed_and_synced() -> Result<()> {
@@ -328,6 +319,15 @@ fn git_rev_parse(cwd: &std::path::Path, rev: &str) -> Result<String> {
 
 #[test]
 fn failed_fast_forward_checkout_must_not_advance_the_branch() -> Result<()> {
+    check_blocked_checkout(false)
+}
+
+#[test]
+fn ignored_file_blocking_upstream_directory_survives_checkout() -> Result<()> {
+    check_blocked_checkout(true)
+}
+
+fn check_blocked_checkout(file_obstruction: bool) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let setup = TestRepoSetup::new()?;
@@ -347,11 +347,27 @@ fn failed_fast_forward_checkout_must_not_advance_the_branch() -> Result<()> {
     let upstream_head = git_rev_parse(&second_clone, "HEAD")?;
 
     let locked_dir = setup.local_path.join("locked");
-    std::fs::create_dir_all(&locked_dir)?;
-    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o555))?;
-    if std::fs::write(locked_dir.join("probe"), "").is_ok() {
-        // Running as root: the permission trap cannot make the checkout fail.
-        return Ok(());
+    // If the process bypasses directory permissions, exercise a real
+    // checkout obstruction instead of reporting success without syncing.
+    let use_file = if file_obstruction {
+        true
+    } else {
+        std::fs::create_dir(&locked_dir)?;
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o555))?;
+        let probe = locked_dir.join("probe");
+        match std::fs::write(&probe, "") {
+            Ok(()) => {
+                std::fs::remove_file(probe)?;
+                std::fs::remove_dir(&locked_dir)?;
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => false,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    if use_file {
+        std::fs::write(setup.local_path.join(".git/info/exclude"), "/locked\n")?;
+        std::fs::write(&locked_dir, "private")?;
     }
 
     let before = git_rev_parse(&setup.local_path, "HEAD")?;
@@ -368,11 +384,13 @@ fn failed_fast_forward_checkout_must_not_advance_the_branch() -> Result<()> {
     let mut synchronizer =
         RepositorySynchronizer::new_with_detected_branch(&setup.local_path, sync_config)?;
     let result = synchronizer.sync(false);
-    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755))?;
-    assert!(
-        result.is_err(),
-        "checkout into a read-only directory should fail the sync"
-    );
+    if use_file {
+        setup.assert_file_content("locked", "private")?;
+        std::fs::remove_file(&locked_dir)?;
+    } else {
+        std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755))?;
+    }
+    assert!(result.is_err(), "blocked checkout should fail the sync");
     assert_eq!(
         git_rev_parse(&setup.local_path, "HEAD")?,
         before,

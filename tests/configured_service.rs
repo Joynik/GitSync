@@ -15,8 +15,19 @@ impl Drop for Service {
     }
 }
 
+fn isolated_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .env_remove("GIT_SYNC_DIRECTORY")
+        .env_remove("GIT_SYNC_REMOTE")
+        .env("GIT_SYNC_NO_MENU", "1");
+    cmd
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
+    let output = isolated_command("git")
         .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
         .args(args)
         .current_dir(dir)
@@ -27,7 +38,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
-fn wait_for(description: &str, predicate: impl Fn() -> bool) {
+fn wait_for(description: &str, mut predicate: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(15);
     while !predicate() {
         assert!(Instant::now() < deadline, "{description}");
@@ -59,7 +70,7 @@ fn service_reloads_prepares_and_resumes_after_a_merge_conflict() -> Result<()> {
     fs::write(first.join("local.secret"), "local only\n")?;
 
     let _first_service = Service(
-        Command::new(env!("CARGO_BIN_EXE_gitsync"))
+        isolated_command(env!("CARGO_BIN_EXE_gitsync"))
             .args([
                 "--config",
                 config.to_str().unwrap(),
@@ -67,8 +78,6 @@ fn service_reloads_prepares_and_resumes_after_a_merge_conflict() -> Result<()> {
                 "--interval",
                 "1",
             ])
-            .env_remove("GIT_SYNC_DIRECTORY")
-            .env("GIT_SYNC_NO_MENU", "1")
             .stdout(Stdio::null())
             .spawn()?,
     );
@@ -102,7 +111,7 @@ fn service_reloads_prepares_and_resumes_after_a_merge_conflict() -> Result<()> {
     let second_log = second_config_dir.join("errors.log");
     fs::write(&second_config, format!("[[repositories]]\nname = \"BM\"\npath = {:?}\nuri = {:?}\ncreate = true\n[[repositories]]\npath = {:?}\nuri = {:?}\n", second, remote, blocked, remote))?;
     let second_service = Service(
-        Command::new(env!("CARGO_BIN_EXE_gitsync"))
+        isolated_command(env!("CARGO_BIN_EXE_gitsync"))
             .args([
                 "--config",
                 second_config.to_str().unwrap(),
@@ -110,8 +119,6 @@ fn service_reloads_prepares_and_resumes_after_a_merge_conflict() -> Result<()> {
                 "--interval",
                 "1",
             ])
-            .env_remove("GIT_SYNC_DIRECTORY")
-            .env("GIT_SYNC_NO_MENU", "1")
             .stdout(Stdio::null())
             .spawn()?,
     );
@@ -182,11 +189,8 @@ fn status_reports_the_watch_process_and_rejects_invalid_snapshots() -> Result<()
     let config = root.path().join("custom.toml");
     let snapshot = config.with_added_extension("status.json");
     let command = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_gitsync"));
+        let mut command = isolated_command(env!("CARGO_BIN_EXE_gitsync"));
         command.args(["--config"]).arg(&config);
-        command
-            .env("GIT_SYNC_NO_MENU", "1")
-            .env_remove("GIT_SYNC_DIRECTORY");
         command
     };
     let status = || command().args(["status", "--json"]).output();
@@ -230,13 +234,8 @@ fn status_reports_the_watch_process_and_rejects_invalid_snapshots() -> Result<()
 }
 
 fn watch_command(config: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gitsync"));
-    cmd.arg("--config")
-        .arg(config)
-        .env_remove("GIT_SYNC_DIRECTORY")
-        .env_remove("GIT_SYNC_REMOTE")
-        .env("GIT_SYNC_NO_MENU", "1")
-        .env("RUST_LOG", "info");
+    let mut cmd = isolated_command(env!("CARGO_BIN_EXE_gitsync"));
+    cmd.arg("--config").arg(config).env("RUST_LOG", "info");
     cmd
 }
 
@@ -368,5 +367,45 @@ fn event_only_watch_rechecks_push_url_after_startup() -> Result<()> {
     wait_for("destination check on event", || logged("TOML address"));
     assert_eq!(git(&root.join("other"), &["show", "main:file"])?, "initial");
     assert_eq!(git(&local, &["show", "HEAD:file"])?, "initial");
+    Ok(())
+}
+
+#[test]
+fn preview_does_not_commit_push_or_clone_configured_repositories() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    checkout(root)?;
+    let local = root.join("local");
+    let remote = root.join("remote");
+    let missing = root.join("missing");
+    let config = root.join("config.toml");
+    let original = format!(
+        "{}\n[[repositories]]\npath = {missing:?}\nuri = {remote:?}\ncreate = true\n",
+        fs::read_to_string(&config)?
+    );
+    fs::write(&config, &original)?;
+    fs::write(local.join("file"), "private edit")?;
+    let before = git(&local, &["rev-parse", "HEAD"])?;
+    let output = root.join("preview");
+    let _preview = Service(
+        watch_command(&config)
+            .args(["watch", "--dry-run"])
+            .stdout(fs::File::create(&output)?)
+            .spawn()?,
+    );
+    wait_for("both preview workers processed their repositories", || {
+        fs::read_to_string(&output).is_ok_and(|text| {
+            text.contains("DRY RUN: Would perform sync now")
+                && text.contains("No Git checkout available")
+        })
+    });
+    assert_eq!(git(&local, &["rev-parse", "HEAD"])?, before);
+    assert_eq!(git(&remote, &["rev-parse", "main"])?, before);
+    assert_eq!(fs::read_to_string(local.join("file"))?, "private edit");
+    assert_eq!(git(&local, &["status", "--porcelain"])?, " M file\n");
+    assert!(!missing.try_exists()?);
+    assert_eq!(fs::read_to_string(&config)?, original);
+    assert!(!config.with_added_extension("status.json").try_exists()?);
+    assert!(!root.join("errors.log").try_exists()?);
     Ok(())
 }

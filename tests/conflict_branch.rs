@@ -27,6 +27,11 @@ fn remote_branch_exists(repo_path: &std::path::Path, branch: &str) -> Result<boo
         .args(["ls-remote", "--heads", "origin", branch])
         .output()?;
 
+    anyhow::ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     Ok(!output.stdout.is_empty())
 }
 
@@ -66,8 +71,11 @@ fn conflict_branch_disabled_by_default() -> Result<()> {
 
     // Should fail with manual intervention required
     assert!(
-        result.is_err(),
-        "Sync should fail when conflict_branch is disabled"
+        matches!(
+            result,
+            Err(gitsync::SyncError::ManualInterventionRequired { .. })
+        ),
+        "expected conflict with fallback disabled, got {result:?}"
     );
 
     // Should still be on master
@@ -186,28 +194,17 @@ fn conflict_branch_returns_to_target_after_resolution() -> Result<()> {
     // 2. Merging/resolving on second clone
     // 3. Pushing to master
 
-    // Pull the fallback branch
-    Command::new("git")
-        .current_dir(&second)
-        .args(["fetch", "origin", &fallback_branch])
-        .status()?;
-
-    // Reset master to include our changes (simulating conflict resolution)
-    // For simplicity, just accept local's version
-    Command::new("git")
-        .current_dir(&second)
-        .args(["checkout", "master"])
-        .status()?;
-
-    Command::new("git")
-        .current_dir(&second)
-        .args([
+    common::run_git_command(&second, &["fetch", "origin", &fallback_branch])?;
+    common::run_git_command(&second, &["checkout", "master"])?;
+    common::run_git_command(
+        &second,
+        &[
             "merge",
             "-X",
             "theirs",
-            &format!("origin/{}", fallback_branch),
-        ])
-        .status()?;
+            &format!("origin/{fallback_branch}"),
+        ],
+    )?;
 
     setup.push_from(&second)?;
 

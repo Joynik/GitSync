@@ -1,10 +1,10 @@
 mod common;
 
 use anyhow::Result;
-use common::{abort_watch_task, TestRepoSetup};
-use gitsync::{watch_with_periodic_sync, SyncConfig, WatchConfig};
+use common::{TestRepoSetup, Watch};
+use gitsync::{SyncConfig, WatchConfig};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[tokio::test]
@@ -23,28 +23,28 @@ async fn scoped_watch_ignores_events_outside_selected_paths() -> Result<()> {
         watch_paths: vec![PathBuf::from("sessions")],
         ..Default::default()
     };
-    let local_path = setup.local_path.clone();
-    let watch_handle = tokio::spawn(async move {
-        watch_with_periodic_sync(
-            &local_path,
-            SyncConfig {
-                sync_new_files: true,
-                skip_hooks: false,
-                commit_message: Some("Scoped watch sync".to_string()),
-                remote_name: "origin".to_string(),
-                branch_name: "master".to_string(),
-                conflict_branch: false,
-                target_branch: None,
-            },
-            watch_config,
-            None,
+    let sync_config = SyncConfig {
+        sync_new_files: true,
+        skip_hooks: false,
+        commit_message: Some("Scoped watch sync".to_string()),
+        remote_name: "origin".to_string(),
+        branch_name: "master".to_string(),
+        conflict_branch: false,
+        target_branch: None,
+    };
+    let watch = Watch::start(&setup, sync_config, watch_config, None).await?;
+    fs::write(setup.local_path.join("outside.txt"), "outside\n")?;
+    // A negative assertion needs an observation window. Fail immediately
+    // if the watcher starts a sync for the outside event.
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(800),
+            watch.wait_for("Changes detected, triggering sync")
         )
         .await
-    });
-
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    fs::write(setup.local_path.join("outside.txt"), "outside\n")?;
-    tokio::time::sleep(Duration::from_millis(800)).await;
+        .is_err(),
+        "unexpected sync or watcher exit"
+    );
     setup.pull_in(&second_clone)?;
     assert!(
         !second_clone.join("outside.txt").exists(),
@@ -52,25 +52,9 @@ async fn scoped_watch_ignores_events_outside_selected_paths() -> Result<()> {
     );
 
     fs::write(setup.local_path.join("sessions/inside.txt"), "inside\n")?;
-    wait_for_file(&setup, &second_clone, "sessions/inside.txt").await?;
+    setup.wait_for_push(&second_clone).await?;
+    setup.assert_file_content_in(&second_clone, "sessions/inside.txt", "inside\n")?;
 
-    abort_watch_task(watch_handle).await;
-    Ok(())
-}
-
-async fn wait_for_file(setup: &TestRepoSetup, clone_path: &Path, filename: &str) -> Result<()> {
-    for _ in 0..50 {
-        let _ = setup.pull_in(clone_path);
-        if clone_path.join(filename).exists() {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-
-    setup.pull_in(clone_path)?;
-    anyhow::ensure!(
-        clone_path.join(filename).exists(),
-        "{filename} was not synced"
-    );
+    watch.stop().await;
     Ok(())
 }

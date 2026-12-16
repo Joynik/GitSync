@@ -2,8 +2,7 @@ mod common;
 
 use anyhow::Result;
 use common::TestRepoSetup;
-use gitsync::{RepositorySynchronizer, SyncConfig, SyncError, SyncState};
-use std::fs;
+use gitsync::{RepositorySynchronizer, SyncConfig, SyncError};
 
 #[test]
 fn handle_merge_conflict_with_local_changes() -> Result<()> {
@@ -36,20 +35,13 @@ fn handle_merge_conflict_with_local_changes() -> Result<()> {
     };
 
     let mut sync = RepositorySynchronizer::new_with_detected_branch(&setup.local_path, config)?;
-    let result = sync.sync(false);
-
-    match result {
-        Ok(()) => {
-            // If merge resolved automatically, sync must complete and repository must be aligned.
-            let content = fs::read_to_string(setup.local_path.join("data.txt"))?;
-            assert!(content.contains("line1") && content.contains("line3"));
-            assert_eq!(sync.get_sync_state()?, SyncState::Equal);
-        }
-        Err(SyncError::ManualInterventionRequired { .. }) => {
-            // Conflict could not be resolved automatically.
-        }
-        Err(e) => panic!("Unexpected sync error for conflict case: {e:?}"),
-    }
+    let before = setup.tips()?;
+    let outcome = sync.sync(false);
+    assert!(
+        matches!(outcome, Err(SyncError::ManualInterventionRequired { .. })),
+        "unexpected result {outcome:?}"
+    );
+    setup.assert_conflict_preserved(before, "data.txt", b"line1\nLOCAL\nline3\n")?;
 
     Ok(())
 }
@@ -91,12 +83,13 @@ fn conflict_resolution_with_merge() -> Result<()> {
         RepositorySynchronizer::new_with_detected_branch(&setup.local_path, sync_config)?;
 
     // This conflict should require manual intervention when fallback branches are disabled.
-    let result = synchronizer.sync(false);
-
+    let before = setup.tips()?;
+    let outcome = synchronizer.sync(false);
     assert!(
-        matches!(result, Err(SyncError::ManualInterventionRequired { .. })),
-        "Expected manual intervention for an unresolvable merge conflict, got: {result:?}"
+        matches!(outcome, Err(SyncError::ManualInterventionRequired { .. })),
+        "unexpected result {outcome:?}"
     );
+    setup.assert_conflict_preserved(before, "conflict.txt", b"Local changes\n")?;
 
     Ok(())
 }

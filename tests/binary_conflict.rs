@@ -1,8 +1,8 @@
 mod common;
 
 use anyhow::Result;
-use common::TestRepoSetup;
-use gitsync::{RepositorySynchronizer, SyncConfig};
+use common::{run_git_command, TestRepoSetup};
+use gitsync::{RepositorySynchronizer, SyncConfig, SyncError};
 use std::fs;
 
 #[test]
@@ -41,25 +41,13 @@ fn handle_binary_file_conflict() -> Result<()> {
     };
 
     let mut sync = RepositorySynchronizer::new_with_detected_branch(&setup.local_path, config)?;
-    let _result = sync.sync(false);
-
-    // Binary file should exist after sync attempt
-    assert!(setup.local_path.join("binary.dat").exists());
-
-    Ok(())
-}
-
-// Helper function for running git commands
-fn run_git_command(cwd: &std::path::Path, args: &[&str]) -> Result<()> {
-    let output = std::process::Command::new("git")
-        .current_dir(cwd)
-        .args(args)
-        .output()?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("Git command failed: git {} - {}", args.join(" "), stderr);
-    }
+    let before = setup.tips()?;
+    let outcome = sync.sync(false);
+    assert!(
+        matches!(outcome, Err(SyncError::ManualInterventionRequired { .. })),
+        "unexpected result {outcome:?}"
+    );
+    setup.assert_conflict_preserved(before, "binary.dat", &local_binary)?;
 
     Ok(())
 }
