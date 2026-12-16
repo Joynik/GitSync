@@ -5,6 +5,7 @@ use std::process::Command;
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=macos/Menu.swift");
+        println!("cargo:rerun-if-changed=macos/MenuCore.swift");
         println!("cargo:rerun-if-changed=macos/Info.plist");
         let target = std::env::var("CARGO_CFG_TARGET_ARCH").expect("Cargo target architecture");
         let arch = if target == "aarch64" {
@@ -19,6 +20,10 @@ fn main() {
                 "-target",
                 &format!("{arch}-apple-macosx11.0"),
                 "-O",
+                "-swift-version",
+                "6",
+                "-parse-as-library",
+                "macos/MenuCore.swift",
                 "macos/Menu.swift",
                 "-o",
             ])

@@ -2,18 +2,6 @@ import AppKit
 import Darwin
 import UserNotifications
 
-struct RepositoryStatus: Decodable {
-    let name: String
-    let message: String?
-    let notify: Bool
-    let syncing: Bool?
-}
-
-struct ServiceSnapshot: Decodable {
-    let pid: Int32
-    let repositories: [String: RepositoryStatus]
-}
-
 private enum ServiceAction: Int, CaseIterable {
     case start, restart, stop
 
@@ -28,12 +16,14 @@ private enum MenuIcon: String, CaseIterable {
     case error = "GitSync-error"
 }
 
+@MainActor
 final class Menu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     private let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let center = UNUserNotificationCenter.current()
     private let snapshot: URL
     private let log: URL
     private let brew: URL?
+    private let menuVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
     private var serviceCommandRunning = false
     private lazy var icons: [MenuIcon: NSImage] = Dictionary(uniqueKeysWithValues: MenuIcon.allCases.compactMap { state in
         guard let url = Bundle.main.url(forResource: state.rawValue, withExtension: "png"),
@@ -43,7 +33,10 @@ final class Menu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDeleg
         image.accessibilityDescription = "GitSync"
         return (state, image)
     })
-    private var previous: [String: String] = [:]
+    private var history = NotificationHistory()
+    private var reader = SnapshotReader()
+    private var reading = false
+    private var state: ServiceState = .unavailable
     private var timer: Timer?
     private var notificationsAllowed = false
 
@@ -63,30 +56,60 @@ final class Menu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDeleg
             }
         }
         center.delegate = self
+        render()
         center.requestAuthorization(options: [.alert, .sound]) { [weak self] allowed, _ in
             DispatchQueue.main.async {
                 self?.notificationsAllowed = allowed
-                self?.update()
+                self?.render()
             }
         }
-        update()
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            self?.update()
+        refresh()
+        timer = Timer.scheduledTimer(timeInterval: 1, target: self, selector: #selector(refresh),
+                                     userInfo: nil, repeats: true)
+        timer?.tolerance = 0.2
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        timer?.invalidate()
+    }
+
+    @objc private func refresh() {
+        guard !reading else { return }
+        reading = true
+        DispatchQueue.global(qos: .utility).async { [weak self, snapshot, reader] in
+            var next = reader
+            let observed = next.read(snapshot)
+            let cache = next
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.reader = cache
+                self.reading = false
+                guard observed != self.state else { return }
+                self.state = observed
+                self.render()
+            }
         }
     }
 
-    private func update() {
-        let state = try? JSONDecoder().decode(ServiceSnapshot.self, from: Data(contentsOf: snapshot))
-        let running = state.map { $0.pid > 0 && (kill($0.pid, 0) == 0 || errno == EPERM) } ?? false
-        if !running && brew == nil {
+    private func render() {
+        let service: ServiceSnapshot?
+        switch state {
+        case .running(let current):
+            service = current
+        case .stopped where brew == nil:
             NSApp.terminate(nil)
             return
+        case .stopped, .unavailable:
+            service = nil
         }
-        let repositories = running ? (state?.repositories ?? [:]) : [:]
+        let running = service != nil
+        let repositories = service?.repositories ?? [:]
         let menu = NSMenu()
         menu.autoenablesItems = false
         let iconState: MenuIcon
-        if !running {
+        if state == .unavailable {
+            iconState = .error
+        } else if !running {
             iconState = .pause
         } else if repositories.values.contains(where: { $0.message != nil }) {
             iconState = .error
@@ -98,8 +121,19 @@ final class Menu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDeleg
         let icon = icons[iconState] ?? icons[.idle]
         status.button?.image = icon
         status.button?.title = icon == nil ? "GitSync" : ""
-        status.button?.toolTip = running ? "GitSync is running" : "GitSync is stopped"
-        let summary = running ? (repositories.isEmpty ? "Waiting for repositories" : "Service is running") : "Service is stopped"
+        let serviceVersion = service?.version
+        let title = "GitSync " + (serviceVersion ?? menuVersion ?? "")
+        let summary: String
+        switch state {
+        case .unavailable: summary = "Service status unavailable"
+        case .stopped: summary = "Service is stopped"
+        case .running: summary = repositories.isEmpty ? "Waiting for repositories" : "Service is running"
+        }
+        status.button?.toolTip = title + " · " + summary
+        menu.addItem(withTitle: title, action: nil, keyEquivalent: "").isEnabled = false
+        if let serviceVersion, let menuVersion, serviceVersion != menuVersion {
+            menu.addItem(withTitle: "Menu \(menuVersion)", action: nil, keyEquivalent: "").isEnabled = false
+        }
         menu.addItem(withTitle: summary, action: nil, keyEquivalent: "").isEnabled = false
         var current: [String: String] = [:]
         for (key, repo) in repositories.sorted(by: { $0.value.name < $1.value.name }) {
@@ -107,56 +141,47 @@ final class Menu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDeleg
             menu.addItem(withTitle: "\(repo.name) · \(message)", action: nil, keyEquivalent: "").isEnabled = false
             if notificationsAllowed, repo.notify, let problem = repo.message {
                 current[key] = problem
-                if previous[key] == nil {
-                    let content = UNMutableNotificationContent()
-                    content.title = "GitSync · \(repo.name)"
-                    content.body = "\(problem.prefix(150)) Open the error log for commands and next steps."
-                    center.add(UNNotificationRequest(identifier: key, content: content, trigger: nil))
-                }
             }
         }
-        previous = current
+        if state != .unavailable {
+            for (key, problem) in history.changes(current) {
+                guard let repo = repositories[key] else { continue }
+                let content = UNMutableNotificationContent()
+                content.title = "GitSync · \(repo.name)"
+                content.body = "\(problem.prefix(150)) Open the error log for commands and next steps."
+                center.add(UNNotificationRequest(identifier: key, content: content, trigger: nil))
+            }
+        }
         menu.addItem(.separator())
         if brew != nil {
             for action in ServiceAction.allCases {
                 let item = menu.addItem(withTitle: action.title, action: #selector(controlService), keyEquivalent: "")
                 item.tag = action.rawValue
                 item.target = self
-                item.isEnabled = !serviceCommandRunning && (action == .start ? !running : running)
+                item.isEnabled = state != .unavailable && !serviceCommandRunning && (action == .start ? !running : running)
             }
             menu.addItem(.separator())
         }
         let open = menu.addItem(withTitle: "Open Error Log", action: #selector(openLog), keyEquivalent: "")
         open.target = self
+        menu.addItem(.separator())
+        let exit = menu.addItem(withTitle: "Exit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        exit.target = NSApp
+        exit.toolTip = "Close the menu without stopping the sync service"
         status.menu = menu
     }
 
     @objc private func controlService(_ item: NSMenuItem) {
         guard let brew, let action = ServiceAction(rawValue: item.tag), !serviceCommandRunning else { return }
         serviceCommandRunning = true
-        update()
-        DispatchQueue.global(qos: .userInitiated).async {
-            let process = Process()
-            process.executableURL = brew
-            process.arguments = ["services", action.command, "gitsync"]
-            let output = Pipe()
-            process.standardOutput = output
-            process.standardError = output
-            var failure: String?
-            do {
-                try process.run()
-                let data = output.fileHandleForReading.readDataToEndOfFile()
-                process.waitUntilExit()
-                if process.terminationStatus != 0 {
-                    failure = String(decoding: data, as: UTF8.self)
-                }
-            } catch {
-                failure = error.localizedDescription
-            }
-            let message = failure
+        render()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let message = ServiceCommand.run(brew, ["services", action.command, "gitsync"])
             DispatchQueue.main.async {
+                guard let self else { return }
                 self.serviceCommandRunning = false
-                self.update()
+                self.render()
+                self.refresh()
                 if let message {
                     let alert = NSAlert()
                     alert.messageText = "Could not \(action.command) GitSync"
@@ -171,30 +196,36 @@ final class Menu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDeleg
         NSWorkspace.shared.open(log)
     }
 
-    func userNotificationCenter(
+    nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
-        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+        withCompletionHandler completionHandler: @escaping @Sendable (UNNotificationPresentationOptions) -> Void
     ) {
         completionHandler([.banner, .list])
     }
 
-    func userNotificationCenter(
+    nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
-        withCompletionHandler completionHandler: @escaping () -> Void
+        withCompletionHandler completionHandler: @escaping @Sendable () -> Void
     ) {
         DispatchQueue.main.async { self.openLog(); completionHandler() }
     }
 }
 
-let arguments = CommandLine.arguments
-if arguments.count == 3 || arguments.count == 4 {
-    let app = NSApplication.shared
-    app.setActivationPolicy(.accessory)
-    let delegate = Menu(
-        snapshot: URL(fileURLWithPath: arguments[1]),
-        log: URL(fileURLWithPath: arguments[2]),
-        brew: arguments.count == 4 && !arguments[3].isEmpty ? URL(fileURLWithPath: arguments[3]) : nil
-    )
-    app.delegate = delegate
-    withExtendedLifetime(delegate) { app.run() }
+@main
+enum MenuApplication {
+    @MainActor
+    static func main() {
+        let arguments = CommandLine.arguments
+        if arguments.count == 3 || arguments.count == 4 {
+            let app = NSApplication.shared
+            app.setActivationPolicy(.accessory)
+            let delegate = Menu(
+                snapshot: URL(fileURLWithPath: arguments[1]),
+                log: URL(fileURLWithPath: arguments[2]),
+                brew: arguments.count == 4 && !arguments[3].isEmpty ? URL(fileURLWithPath: arguments[3]) : nil
+            )
+            app.delegate = delegate
+            withExtendedLifetime(delegate) { app.run() }
+        }
+    }
 }
