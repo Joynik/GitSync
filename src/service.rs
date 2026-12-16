@@ -238,6 +238,31 @@ pub async fn run(cli: &Cli, config_path: PathBuf) -> Result<()> {
     if cli.dry_run && !config_path.is_file() {
         anyhow::bail!("Dry run requires an existing configuration or a local repository path");
     }
+    #[cfg(target_os = "macos")]
+    {
+        let mut homebrew = (!cli.dry_run)
+            .then(super::service_macos::Homebrew::detect)
+            .flatten();
+        while run_session(cli, &config_path, homebrew.as_mut()).await? {
+            let install = homebrew
+                .as_mut()
+                .expect("only a Homebrew update requests restart");
+            if let Err(error) = install.restart() {
+                error!(%error, "Could not restart after Homebrew update, resuming current version");
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    run_session(cli, &config_path).await?;
+    Ok(())
+}
+
+async fn run_session(
+    cli: &Cli,
+    config_path: &Path,
+    #[cfg(target_os = "macos")] mut homebrew: Option<&mut super::service_macos::Homebrew>,
+) -> Result<bool> {
+    let config_path = config_path.to_path_buf();
     let log = config_path.with_file_name(if config_path.ends_with("errors.log") {
         "gitsync-errors.log"
     } else {
@@ -247,7 +272,7 @@ pub async fn run(cli: &Cli, config_path: PathBuf) -> Result<()> {
     let menu_enabled = !cli.dry_run && std::env::var_os("GIT_SYNC_NO_MENU").is_none();
     #[cfg(target_os = "macos")]
     let brew = if menu_enabled {
-        super::service_macos::homebrew()
+        homebrew.as_ref().map(|install| install.brew.clone())
     } else {
         None
     };
@@ -299,9 +324,9 @@ pub async fn run(cli: &Cli, config_path: PathBuf) -> Result<()> {
     let mut tick = time::interval(Duration::from_secs(1));
     #[cfg(feature = "tray")]
     let mut tray: Option<tokio::task::JoinHandle<()>> = None;
-    loop {
+    let restart = loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
+            _ = tokio::signal::ctrl_c() => break false,
             Some(result) = workers.join_next(), if !workers.is_empty() => {
                 if let Err(error) = result {
                     error!(%error, "Repository worker stopped unexpectedly");
@@ -309,6 +334,11 @@ pub async fn run(cli: &Cli, config_path: PathBuf) -> Result<()> {
                 }
             }
             _ = tick.tick() => {
+                #[cfg(target_os = "macos")]
+                if homebrew.as_deref_mut().is_some_and(|install| install.update_ready()) {
+                    info!("Homebrew update detected. Finishing active syncs before restart");
+                    break true;
+                }
                 let contents = match fs::read_to_string(&config_path) {
                     Ok(contents) => contents,
                     Err(_) => {
@@ -369,7 +399,7 @@ pub async fn run(cli: &Cli, config_path: PathBuf) -> Result<()> {
                 journal.send(JournalEvent::Clear(config_path.clone()));
             }
         }
-    }
+    };
     let _ = stop.send(true);
     #[cfg(feature = "tray")]
     if let Some(handle) = tray {
@@ -378,7 +408,7 @@ pub async fn run(cli: &Cli, config_path: PathBuf) -> Result<()> {
     while workers.join_next().await.is_some() {}
     drop(journal);
     writer_task.await?;
-    Ok(())
+    Ok(restart)
 }
 
 fn refresh_config(path: &Path, contents: &str) -> Result<Option<String>> {

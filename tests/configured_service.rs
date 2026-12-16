@@ -409,3 +409,94 @@ fn preview_does_not_commit_push_or_clone_configured_repositories() -> Result<()>
     assert!(!root.join("errors.log").try_exists()?);
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn homebrew_upgrade_waits_for_push_and_preserves_watch_arguments() -> Result<()> {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    checkout(root)?;
+    let old = root.join("Cellar/gitsync/0.1.0");
+    let new = root.join("Cellar/gitsync/0.2.0");
+    for path in [&old, &new, root] {
+        fs::create_dir_all(path.join("bin"))?;
+    }
+    fs::create_dir(root.join("opt"))?;
+    let link = root.join("opt/gitsync");
+    symlink(&old, &link)?;
+    fs::write(root.join("bin/brew"), "")?;
+    let binary = old.join("bin/gitsync");
+    fs::copy(env!("CARGO_BIN_EXE_gitsync"), &binary)?;
+    let install = |path: std::path::PathBuf, body: &str| -> Result<()> {
+        fs::write(&path, body)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    };
+    install(
+        new.join("bin/gitsync"),
+        r#"#!/bin/sh
+printf '%s\n' "$$" "$@" > "$FIXTURE/args.tmp"
+mv "$FIXTURE/args.tmp" "$FIXTURE/args"
+"#,
+    )?;
+    install(
+        root.join("remote/hooks/pre-receive"),
+        r#"#!/bin/sh
+touch "$FIXTURE/pushing"
+for i in $(seq 1 150); do
+    if test -f "$FIXTURE/release"; then exit 0; fi
+    sleep 0.1
+done
+exit 1
+"#,
+    )?;
+    fs::write(root.join("local/file"), "pending")?;
+    let config = root.join("config.toml");
+    let log = root.join("output");
+    let mut service = Service(
+        Command::new(binary)
+            .arg("--config")
+            .arg(&config)
+            .args(["watch", "--interval", "0"])
+            .env("FIXTURE", root)
+            .env("GIT_SYNC_NO_MENU", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .env("RUST_LOG", "info")
+            .env_remove("GIT_SYNC_DIRECTORY")
+            .env_remove("GIT_SYNC_REMOTE")
+            .stdout(fs::File::create(&log)?)
+            .spawn()?,
+    );
+    wait_for("push started", || root.join("pushing").exists());
+    fs::remove_file(&link)?;
+    symlink(&new, &link)?;
+    wait_for("service noticed upgrade", || {
+        fs::read_to_string(&log).is_ok_and(|s| s.contains("Homebrew update detected"))
+    });
+    assert!(!root.join("args").try_exists()?);
+    assert_eq!(
+        git(&root.join("remote"), &["show", "main:file"])?,
+        "initial"
+    );
+    fs::write(root.join("release"), "")?;
+    wait_for("replacement process exited", || {
+        service.0.try_wait().unwrap().is_some()
+    });
+    assert!(service.0.wait()?.success());
+    assert_eq!(
+        fs::read_to_string(root.join("args"))?,
+        format!(
+            "{}\n--config\n{}\nwatch\n--interval\n0\n",
+            service.0.id(),
+            config.display()
+        )
+    );
+    assert_eq!(
+        git(&root.join("remote"), &["show", "main:file"])?,
+        "pending"
+    );
+    Ok(())
+}

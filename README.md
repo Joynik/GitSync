@@ -110,7 +110,14 @@ Click the notification or **Open Error Log** in the menu to see what to do. Set 
 in the service environment if you run without a graphical session.
 
 If you installed GitSync with Homebrew, the macOS menu can start, restart, or stop the service. The
-menu stays available when you stop the service.
+menu stays available when you stop the service. The heading shows the running service version or the
+menu version when stopped. If the two versions differ, the menu lists both. **Exit** closes the menu
+and its notifications without stopping synchronization. Restart the service to reopen the menu.
+
+On macOS, the Homebrew watch service detects when Homebrew links a different GitSync version. It
+finishes active syncs, restarts with the same options and opens the updated menu unless
+`GIT_SYNC_NO_MENU=1` is set. A stopped service stays stopped. After upgrading from a release without
+this feature, run `brew services restart gitsync` once to load the new service.
 
 ## Service status
 
@@ -135,7 +142,7 @@ The macOS menu icon follows the system appearance. The optional `tray` Cargo fea
 StatusNotifier with a high-contrast GitSync icon. If your Linux icon theme supports symbolic icons,
 install `assets/gitsync-symbolic.svg` in that theme and pass `--tray-icon gitsync-symbolic`.
 
-Building the macOS menu requires the Xcode command-line tools.
+Building the macOS menu requires Xcode command-line tools with Swift 6.
 
 ## License
 
