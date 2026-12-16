@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.14.2 — 2026-12-16
+
+### Fixed
+
+- Stop managed merges when an incoming file would overwrite an ignored local file.
+- Recheck configured fetch and push addresses on each sync in single-repository watch mode.
+- Disable periodic sync for a zero interval without stopping file monitoring.
+- Keep watch previews from modifying service status, error logs, configuration or checkouts.
+
+### Changed
+
+- Reduce working tree scans and serialize service status writes in a dedicated worker.
+
 ## 0.14.1 — 2026-12-12
 
 ### Fixed
