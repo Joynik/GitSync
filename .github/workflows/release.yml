@@ -24,7 +24,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: xcode-27
             target: aarch64-apple-darwin
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
@@ -49,6 +49,32 @@ jobs:
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
+
+      - name: Select the newest available Xcode 27
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          # Images roll out gradually. Prefer the newest numbered Xcode alias on this host.
+          developer=$(python3 - <<'PYTHON'
+          from pathlib import Path
+          import re
+
+          versions = {}
+          for app in Path("/Applications").glob("Xcode_27*.app"):
+              match = re.fullmatch(r"Xcode_(27(?:[.][0-9]+)*)[.]app", app.name)
+              developer = app / "Contents/Developer"
+              if match and developer.is_dir():
+                  versions[tuple(map(int, match[1].split(".")))] = developer
+          if not versions:
+              raise SystemExit("No Xcode 27 installation found")
+          print(versions[max(versions)])
+          PYTHON
+          )
+          export DEVELOPER_DIR="$developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          xcrun swiftc --version
 
       - name: Install Rust
         run: rustup toolchain install "$RUST_VERSION" --profile minimal --target "$RUST_TARGET"
