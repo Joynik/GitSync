@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.15.0 — 2026-12-17
+
+### Added
+
+- Show the running version in the macOS menu and add Exit to close the menu independently.
+- Restart the macOS Homebrew service and menu after an upgrade once active syncs finish.
+
+### Fixed
+
+- Verify the service start time before showing its status in the macOS menu.
+- Keep the menu open during temporary status errors and notify when a repository error changes.
+- Limit Homebrew commands to 30 seconds and avoid rebuilding an unchanged menu every second.
+
 ## 0.14.2 — 2026-12-16
 
 ### Fixed
