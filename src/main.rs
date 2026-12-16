@@ -465,19 +465,6 @@ async fn run_check(repo_path: &std::path::Path, config: SyncConfig) -> Result<()
     // Create synchronizer with auto-detected branch
     let mut synchronizer = RepositorySynchronizer::new_with_detected_branch(repo_path, config)?;
 
-    // Get current branch
-    let current_branch = synchronizer.get_current_branch()?;
-    info!("Current branch: {}", current_branch);
-
-    // Check repository state
-    let repo_state = synchronizer.get_repository_state()?;
-    info!("Repository state: {:?}", repo_state);
-
-    // Check sync state
-    let sync_state = synchronizer.get_sync_state()?;
-    info!("Sync state: {:?}", sync_state);
-
-    // Run check
     synchronizer.sync(true)?;
 
     println!("Check passed - repository is ready to sync");
@@ -488,19 +475,6 @@ async fn run_sync(repo_path: &std::path::Path, config: SyncConfig) -> Result<()>
     // Create synchronizer with auto-detected branch
     let mut synchronizer = RepositorySynchronizer::new_with_detected_branch(repo_path, config)?;
 
-    // Get current branch
-    let current_branch = synchronizer.get_current_branch()?;
-    info!("Current branch: {}", current_branch);
-
-    // Check repository state
-    let repo_state = synchronizer.get_repository_state()?;
-    info!("Repository state: {:?}", repo_state);
-
-    // Check sync state
-    let sync_state = synchronizer.get_sync_state()?;
-    info!("Sync state: {:?}", sync_state);
-
-    // Run sync
     synchronizer.sync(false)?;
 
     println!("Sync completed successfully");

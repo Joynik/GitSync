@@ -196,6 +196,21 @@ impl RepositorySynchronizer {
 
     /// Get the current repository state
     pub fn get_repository_state(&self) -> Result<RepositoryState> {
+        let state = self.operation_state()?;
+        if state != RepositoryState::Clean {
+            return Ok(state);
+        }
+        let mut options = StatusOptions::new();
+        options.include_untracked(true);
+        if self.repo.statuses(Some(&mut options))?.is_empty() {
+            Ok(RepositoryState::Clean)
+        } else {
+            Ok(RepositoryState::Dirty)
+        }
+    }
+
+    // Sync only needs to rule out pending operations before fetching.
+    fn operation_state(&self) -> Result<RepositoryState> {
         // Check if HEAD is detached
         match self.repo.head_detached() {
             Ok(true) => return Ok(RepositoryState::DetachedHead),
@@ -208,18 +223,7 @@ impl RepositorySynchronizer {
         // Check for various in-progress operations
         let state = self.repo.state();
         match state {
-            git2::RepositoryState::Clean => {
-                // Check if working directory is dirty
-                let mut status_opts = StatusOptions::new();
-                status_opts.include_untracked(true);
-                let statuses = self.repo.statuses(Some(&mut status_opts))?;
-
-                if statuses.is_empty() {
-                    Ok(RepositoryState::Clean)
-                } else {
-                    Ok(RepositoryState::Dirty)
-                }
-            }
+            git2::RepositoryState::Clean => Ok(RepositoryState::Clean),
             git2::RepositoryState::Merge => Ok(RepositoryState::Merging),
             git2::RepositoryState::Rebase
             | git2::RepositoryState::RebaseInteractive
@@ -274,19 +278,14 @@ impl RepositorySynchronizer {
 
     /// Check if there are unhandled file states that should prevent sync
     pub fn check_unhandled_files(&self) -> Result<Option<UnhandledFileState>> {
-        let mut status_opts = StatusOptions::new();
-        status_opts.include_untracked(true);
-
-        let statuses = self.repo.statuses(Some(&mut status_opts))?;
-
-        for entry in statuses.iter() {
-            let status = entry.status();
-            let path = entry.path().unwrap_or("<unknown>").to_string();
-
-            // Check for conflicted files
-            if status.is_conflicted() {
-                return Ok(Some(UnhandledFileState::Conflicted { path }));
-            }
+        let index = self.repo.index()?;
+        if let Some(conflict) = index.conflicts()?.next() {
+            let conflict = conflict?;
+            let entry = conflict.our.or(conflict.their).or(conflict.ancestor);
+            let path = entry
+                .map(|entry| String::from_utf8_lossy(&entry.path).into_owned())
+                .unwrap_or_else(|| "<unknown>".into());
+            return Ok(Some(UnhandledFileState::Conflicted { path }));
         }
 
         Ok(None)
@@ -971,7 +970,7 @@ impl RepositorySynchronizer {
         info!("Starting sync operation (check_only: {})", check_only);
 
         // Check repository state
-        let repo_state = self.get_repository_state()?;
+        let repo_state = self.operation_state()?;
         match repo_state {
             RepositoryState::Clean | RepositoryState::Dirty => {
                 // These states are OK to continue
