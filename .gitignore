@@ -39,6 +39,10 @@ AGENTS.md
 PROJECT.md
 TOOLS.md
 STANDARDS.md
+SKILLS.md
+TEST.md
+ARCHITECTURE.md
+.deps-check
 
 # Rust
 target/
