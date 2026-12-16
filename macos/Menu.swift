@@ -196,18 +196,17 @@ final class Menu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDeleg
         NSWorkspace.shared.open(log)
     }
 
+    // Async delegate methods avoid SDK-specific completion handler sendability.
     nonisolated func userNotificationCenter(
-        _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
-        withCompletionHandler completionHandler: @escaping @Sendable (UNNotificationPresentationOptions) -> Void
-    ) {
-        completionHandler([.banner, .list])
+        _ center: UNUserNotificationCenter, willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .list]
     }
 
     nonisolated func userNotificationCenter(
-        _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
-        withCompletionHandler completionHandler: @escaping @Sendable () -> Void
-    ) {
-        DispatchQueue.main.async { self.openLog(); completionHandler() }
+        _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse
+    ) async {
+        await openLog()
     }
 }
 
