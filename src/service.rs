@@ -10,16 +10,26 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc;
 use std::time::Duration;
 use tokio::{sync::watch, task::JoinSet, time};
 use tracing::{error, info};
 
 #[derive(Clone)]
-struct Journal {
+struct Journal(mpsc::Sender<JournalEvent>);
+
+enum JournalEvent {
+    Update(PathBuf, RepositoryStatus),
+    #[cfg(target_os = "macos")]
+    Started(PathBuf),
+    Clear(PathBuf),
+    Retain(PathBuf, Vec<PathBuf>),
+}
+
+struct JournalWriter {
+    dry_run: bool,
     path: PathBuf,
-    messages: Arc<Mutex<BTreeMap<PathBuf, RepositoryStatus>>>,
-    identity: Option<Arc<ServiceIdentity>>,
+    identity: Option<ServiceIdentity>,
     status_path: PathBuf,
     #[cfg(target_os = "macos")]
     menu_snapshot: Option<PathBuf>,
@@ -50,25 +60,8 @@ impl Journal {
     }
 
     fn update(&self, key: &Path, name: &str, message: Option<&str>, action: &str, notify: bool) {
-        let mut messages = self.messages.lock().expect("journal lock");
-        if let Some(previous) = messages.get_mut(key) {
-            if previous.message.as_deref() == message
-                && previous.name == name
-                && previous.action == action
-                && previous.notify == notify
-            {
-                if previous.syncing {
-                    previous.syncing = false;
-                    self.publish_snapshot(&messages);
-                }
-                return;
-            }
-        }
-        if let Some(message) = message {
-            error!(repository = name, %message, "{action}");
-        }
-        messages.insert(
-            key.to_path_buf(),
+        self.send(JournalEvent::Update(
+            key.to_owned(),
             RepositoryStatus {
                 name: name.into(),
                 message: message.map(str::to_owned),
@@ -77,11 +70,105 @@ impl Journal {
                 action: action.into(),
                 since: jiff::Timestamp::now(),
             },
+        ));
+    }
+
+    fn send(&self, event: JournalEvent) {
+        if self.0.send(event).is_err() {
+            error!("Journal writer stopped");
+        }
+    }
+
+    fn sync_result(&self, path: &Path, name: &str, result: &gitsync::Result<()>) {
+        let (message, action) = match result {
+            Ok(()) => return self.report(path, name, None, ""),
+            Err(SyncError::MergeConflict { paths }) => (
+                format!("Conflict in {} file(s): {}", paths.len(), paths.iter().map(|path| format!("{path:?}")).collect::<Vec<_>>().join(", ")),
+                "In this folder run git status. Edit the conflicted files or use git checkout --ours -- <file> for the local version and git checkout --theirs -- <file> for the GitHub version. Stage the result with git add -- <file>, or confirm deletion with git rm -- <file>. Run git commit to finish. To cancel the merge, run git merge --abort.",
+            ),
+            Err(SyncError::ManualInterventionRequired { reason }) => (
+                reason.clone(), "Complete the Git operation. GitSync will check again automatically.",
+            ),
+            Err(SyncError::AuthenticationFailed { .. }) => (
+                "Git authentication failed".into(),
+                "Check SSH or HTTPS credentials as the service user. For HTTPS with GitHub CLI use gh auth status and gh auth setup-git.",
+            ),
+            Err(SyncError::NetworkError(_)) => (
+                "Network unavailable".into(), "GitSync will retry automatically.",
+            ),
+            Err(SyncError::HookRejected { .. }) => (
+                "A Git hook rejected the commit".into(), "Run git status and check the repository hooks.",
+            ),
+            Err(_) => (
+                "Git could not synchronize this repository".into(),
+                "Run git status and git fetch origin in the repository to diagnose the error. GitSync will retry.",
+            ),
+        };
+        self.update(
+            path,
+            name,
+            Some(&message),
+            action,
+            matches!(
+                result,
+                Err(SyncError::MergeConflict { .. }
+                    | SyncError::AuthenticationFailed { .. }
+                    | SyncError::HookRejected { .. })
+            ),
         );
-        self.publish(&messages);
+    }
+}
+
+impl JournalWriter {
+    // A single consumer owns the state and publishes changes in arrival order.
+    fn run(self, events: mpsc::Receiver<JournalEvent>) {
+        let mut messages = BTreeMap::<PathBuf, RepositoryStatus>::new();
+        for event in events {
+            match event {
+                JournalEvent::Update(path, status) => {
+                    if let Some(previous) = messages.get_mut(&path) {
+                        if previous.message == status.message
+                            && previous.name == status.name
+                            && previous.action == status.action
+                            && previous.notify == status.notify
+                        {
+                            if previous.syncing {
+                                previous.syncing = false;
+                                self.publish_snapshot(&messages);
+                            }
+                            continue;
+                        }
+                    }
+                    if let Some(message) = &status.message {
+                        error!(repository = status.name, %message, "{}", status.action);
+                    }
+                    messages.insert(path, status);
+                }
+                #[cfg(target_os = "macos")]
+                JournalEvent::Started(path) => {
+                    if let Some(status) = messages.get_mut(&path) {
+                        status.syncing = true;
+                        self.publish_snapshot(&messages);
+                    }
+                    continue;
+                }
+                JournalEvent::Clear(path) => {
+                    if messages.remove(&path).is_none() {
+                        continue;
+                    }
+                }
+                JournalEvent::Retain(config, paths) => {
+                    messages.retain(|key, _| key == &config || paths.contains(key));
+                }
+            }
+            self.publish(&messages);
+        }
     }
 
     fn publish(&self, messages: &BTreeMap<PathBuf, RepositoryStatus>) {
+        if self.dry_run {
+            return;
+        }
         let result = (|| -> Result<()> {
             let mut file = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
             for (path, status) in messages {
@@ -101,15 +188,6 @@ impl Journal {
         }
 
         self.publish_snapshot(messages);
-    }
-
-    #[cfg(target_os = "macos")]
-    fn sync_started(&self, path: &Path) {
-        let mut messages = self.messages.lock().expect("journal lock");
-        if let Some(status) = messages.get_mut(path) {
-            status.syncing = true;
-            self.publish_snapshot(&messages);
-        }
     }
 
     fn publish_snapshot(&self, messages: &BTreeMap<PathBuf, RepositoryStatus>) {
@@ -153,62 +231,13 @@ impl Journal {
             error!(%error, path = %path.display(), "Could not write service status");
         }
     }
-
-    fn clear_configuration_problem(&self, path: &Path) {
-        let mut messages = self.messages.lock().expect("journal lock");
-        if messages.remove(path).is_some() {
-            self.publish(&messages);
-        }
-    }
-
-    fn retain_config(&self, config_path: &Path, paths: &[PathBuf]) {
-        let mut messages = self.messages.lock().expect("journal lock");
-        messages.retain(|key, _| key == config_path || paths.contains(key));
-        self.publish(&messages);
-    }
-
-    fn sync_result(&self, path: &Path, name: &str, result: &gitsync::Result<()>) {
-        let (message, action) = match result {
-            Ok(()) => return self.report(path, name, None, ""),
-            Err(SyncError::MergeConflict { paths }) => (
-                format!("Conflict in {} file(s): {}", paths.len(), paths.iter().map(|path| format!("{path:?}")).collect::<Vec<_>>().join(", ")),
-                "In this folder run git status. Edit the conflicted files or use git checkout --ours -- <file> for the local version and git checkout --theirs -- <file> for the GitHub version. Stage the result with git add -- <file>, or confirm deletion with git rm -- <file>. Run git commit to finish. To cancel the merge, run git merge --abort.",
-            ),
-            Err(SyncError::ManualInterventionRequired { reason }) => (
-                reason.clone(), "Complete the Git operation. GitSync will check again automatically.",
-            ),
-            Err(SyncError::AuthenticationFailed { .. }) => (
-                "Git authentication failed".into(),
-                "Check SSH or HTTPS credentials as the service user. For HTTPS with GitHub CLI use gh auth status and gh auth setup-git.",
-            ),
-            Err(SyncError::NetworkError(_)) => (
-                "Network unavailable".into(), "GitSync will retry automatically.",
-            ),
-            Err(SyncError::HookRejected { .. }) => (
-                "A Git hook rejected the commit".into(), "Run git status and check the repository hooks.",
-            ),
-            Err(_) => (
-                "Git could not synchronize this repository".into(),
-                "Run git status and git fetch origin in the repository to diagnose the error. GitSync will retry.",
-            ),
-        };
-        self.update(
-            path,
-            name,
-            Some(&message),
-            action,
-            matches!(
-                result,
-                Err(SyncError::MergeConflict { .. }
-                    | SyncError::AuthenticationFailed { .. }
-                    | SyncError::HookRejected { .. })
-            ),
-        );
-    }
 }
 
 pub async fn run(cli: &Cli, config_path: PathBuf) -> Result<()> {
     let config_path = std::path::absolute(config_path)?;
+    if cli.dry_run && !config_path.is_file() {
+        anyhow::bail!("Dry run requires an existing configuration or a local repository path");
+    }
     let log = config_path.with_file_name(if config_path.ends_with("errors.log") {
         "gitsync-errors.log"
     } else {
@@ -239,25 +268,31 @@ pub async fn run(cli: &Cli, config_path: PathBuf) -> Result<()> {
     } else {
         menu_dir.as_ref().map(|dir| dir.path().join("status.json"))
     };
-    let identity = ServiceIdentity::current()
-        .map_err(|error| error!(%error, "Could not identify the watch process"))
-        .ok()
-        .map(Arc::new);
-    let journal = Journal {
+    let identity = (!cli.dry_run)
+        .then(|| {
+            ServiceIdentity::current()
+                .map_err(|error| error!(%error, "Could not identify the watch process"))
+                .ok()
+        })
+        .flatten();
+    let writer = JournalWriter {
+        dry_run: cli.dry_run,
         identity,
         status_path: service_status::path(&config_path),
         path: log,
-        messages: Arc::default(),
         #[cfg(target_os = "macos")]
         menu_snapshot,
     };
-    journal.publish(&BTreeMap::new());
+    writer.publish(&BTreeMap::new());
     #[cfg(target_os = "macos")]
-    if let Some(snapshot) = &journal.menu_snapshot {
-        if let Err(error) = super::service_macos::launch(snapshot, &journal.path, brew.as_deref()) {
+    if let Some(snapshot) = &writer.menu_snapshot {
+        if let Err(error) = super::service_macos::launch(snapshot, &writer.path, brew.as_deref()) {
             error!(%error, "Could not launch the GitSync menu");
         }
     }
+    let (sender, events) = mpsc::channel();
+    let journal = Journal(sender);
+    let writer_task = tokio::task::spawn_blocking(move || writer.run(events));
     let mut last_contents = None;
     let mut workers = JoinSet::<()>::new();
     let (mut stop, _) = watch::channel(false);
@@ -282,7 +317,7 @@ pub async fn run(cli: &Cli, config_path: PathBuf) -> Result<()> {
                     }
                 };
                 if last_contents.as_ref() == Some(&contents) {
-                    journal.clear_configuration_problem(&config_path);
+                    journal.send(JournalEvent::Clear(config_path.clone()));
                     continue;
                 }
                 let config = match toml::from_str::<gitsync::Config>(&contents) {
@@ -293,12 +328,16 @@ pub async fn run(cli: &Cli, config_path: PathBuf) -> Result<()> {
                         continue;
                     }
                 };
-                let contents = match refresh_config(&config_path, &contents) {
-                    Ok(Some(updated)) => updated,
-                    Ok(None) => continue, // An editor saved a new version during migration.
-                    Err(error) => {
-                        error!(%error, "Could not update TOML defaults");
-                        contents
+                let contents = if cli.dry_run {
+                    contents
+                } else {
+                    match refresh_config(&config_path, &contents) {
+                        Ok(Some(updated)) => updated,
+                        Ok(None) => continue, // An editor saved a new version during migration.
+                        Err(error) => {
+                            error!(%error, "Could not update TOML defaults");
+                            contents
+                        }
                     }
                 };
                 let loader = ConfigLoader::from_config(config);
@@ -312,7 +351,7 @@ pub async fn run(cli: &Cli, config_path: PathBuf) -> Result<()> {
                 let (next_stop, receiver) = watch::channel(false);
                 stop = next_stop;
                 let paths = configured_repositories_for_command(&loader.load()?, &cli.command);
-                journal.retain_config(&config_path, &paths);
+                journal.send(JournalEvent::Retain(config_path.clone(), paths));
                 #[cfg(feature = "tray")]
                 let controls = start_workers(cli, &loader, &journal, receiver, &mut workers)?;
                 #[cfg(feature = "tray")]
@@ -327,7 +366,7 @@ pub async fn run(cli: &Cli, config_path: PathBuf) -> Result<()> {
                 #[cfg(not(feature = "tray"))]
                 start_workers(cli, &loader, &journal, receiver, &mut workers)?;
                 last_contents = Some(contents);
-                journal.clear_configuration_problem(&config_path);
+                journal.send(JournalEvent::Clear(config_path.clone()));
             }
         }
     }
@@ -337,6 +376,8 @@ pub async fn run(cli: &Cli, config_path: PathBuf) -> Result<()> {
         handle.abort();
     }
     while workers.join_next().await.is_some() {}
+    drop(journal);
+    writer_task.await?;
     Ok(())
 }
 
@@ -482,8 +523,7 @@ fn start_workers(
             watch_paths,
         );
         watch_config.periodic_sync_interval_ms =
-            resolve_watch_interval_ms(interval, repository.interval, config.defaults.sync_interval)
-                .filter(|interval| *interval > 0);
+            resolve_watch_interval_ms(interval, repository.interval, config.defaults.sync_interval);
         let journal = journal.clone();
         let name = repository.name.unwrap_or_else(|| {
             path.file_name()
@@ -499,7 +539,7 @@ fn start_workers(
             move |event| match event {
                 ServiceSyncEvent::Started => {
                     #[cfg(target_os = "macos")]
-                    observer.0.sync_started(&observer.1);
+                    observer.0.send(JournalEvent::Started(observer.1.clone()));
                 }
                 ServiceSyncEvent::Finished(result) => {
                     observer.0.sync_result(&observer.1, &observer.2, result);

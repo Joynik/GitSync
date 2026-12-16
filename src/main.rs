@@ -6,7 +6,7 @@ mod service_status;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use gitsync::{
-    watch_with_periodic_sync, Config, ConfigLoader, DefaultConfig, RepositoryConfig,
+    watch::watch_with_remote, Config, ConfigLoader, DefaultConfig, RepositoryConfig,
     RepositorySynchronizer, SyncConfig, SyncError, WatchConfig,
 };
 use std::env;
@@ -203,7 +203,7 @@ async fn run(cli: Cli) -> Result<()> {
         return service_status::print(&loader.config_path()?, json);
     }
 
-    if matches!(cli.command, None | Some(Commands::Watch { .. })) {
+    if !cli.dry_run && matches!(cli.command, None | Some(Commands::Watch { .. })) {
         let config_path = loader.config_path()?;
         write_config(&config_path, false)
             .with_context(|| format!("Could not initialize config at {}", config_path.display()))?;
@@ -269,7 +269,8 @@ fn resolve_watch_interval_ms(
     cli_interval
         .or(repo_interval)
         .or(Some(default_interval))
-        .map(|secs| secs * 1000)
+        .filter(|secs| *secs != 0)
+        .map(|secs| secs.saturating_mul(1000))
 }
 
 fn resolve_repo_watch_config(
@@ -303,6 +304,9 @@ fn resolve_repo_watch_config(
 async fn run_for_single_repo(cli: &Cli, loader: &ConfigLoader, repo_path: PathBuf) -> Result<()> {
     // Ensure the repository exists (clone if needed)
     let repo_config = loader.load_for_repo(&repo_path)?;
+    if cli.dry_run && !repo_path.join(".git").exists() {
+        anyhow::bail!("Dry run requires an existing local Git repository");
+    }
     ensure_repository_exists(&repo_path, repo_config.uri.as_deref())?;
 
     // Log which repository we're working with
@@ -325,7 +329,6 @@ async fn run_for_single_repo(cli: &Cli, loader: &ConfigLoader, repo_path: PathBu
         None => {
             // Default to watch if no command specified
             let config = loader.load()?;
-            let repo_config = loader.load_for_repo(&repo_path)?;
 
             #[cfg(feature = "tray")]
             let enable_tray = env::var("GIT_SYNC_TRAY").is_ok();
@@ -361,9 +364,15 @@ async fn run_for_single_repo(cli: &Cli, loader: &ConfigLoader, repo_path: PathBu
                 info!("Starting watch mode (default)");
             }
 
-            watch_with_periodic_sync(&repo_path, sync_config, watch_config, interval_ms)
-                .await
-                .map_err(|e| anyhow::anyhow!(e))
+            watch_with_remote(
+                &repo_path,
+                sync_config,
+                watch_config,
+                interval_ms,
+                repo_config.uri,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!(e))
         }
         Some(Commands::Sync { check_only }) => {
             if *check_only {
@@ -384,7 +393,6 @@ async fn run_for_single_repo(cli: &Cli, loader: &ConfigLoader, repo_path: PathBu
             tray_icon,
         }) => {
             let config = loader.load()?;
-            let repo_config = loader.load_for_repo(&repo_path)?;
 
             #[cfg(feature = "tray")]
             let enable_tray = *tray || env::var("GIT_SYNC_TRAY").is_ok();
@@ -427,9 +435,15 @@ async fn run_for_single_repo(cli: &Cli, loader: &ConfigLoader, repo_path: PathBu
                 info!("Starting watch mode");
             }
 
-            watch_with_periodic_sync(&repo_path, sync_config, watch_config, interval_ms)
-                .await
-                .map_err(|e| anyhow::anyhow!(e))
+            watch_with_remote(
+                &repo_path,
+                sync_config,
+                watch_config,
+                interval_ms,
+                repo_config.uri,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!(e))
         }
         Some(Commands::Init { .. } | Commands::Version | Commands::Status { .. }) => unreachable!(),
     }
@@ -683,6 +697,9 @@ mod tests {
 
     #[test]
     fn watch_interval_precedence_is_cli_then_repo_then_default() {
+        assert_eq!(resolve_watch_interval_ms(Some(0), Some(10), 20), None);
+        assert_eq!(resolve_watch_interval_ms(None, Some(0), 20), None);
+        assert_eq!(resolve_watch_interval_ms(None, None, 0), None);
         assert_eq!(resolve_watch_interval_ms(Some(5), Some(10), 20), Some(5000));
         assert_eq!(resolve_watch_interval_ms(None, Some(10), 20), Some(10000));
         assert_eq!(resolve_watch_interval_ms(None, None, 20), Some(20000));

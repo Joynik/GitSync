@@ -228,3 +228,145 @@ fn status_reports_the_watch_process_and_rejects_invalid_snapshots() -> Result<()
     check_error("Invalid service status")?;
     Ok(())
 }
+
+fn watch_command(config: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gitsync"));
+    cmd.arg("--config")
+        .arg(config)
+        .env_remove("GIT_SYNC_DIRECTORY")
+        .env_remove("GIT_SYNC_REMOTE")
+        .env("GIT_SYNC_NO_MENU", "1")
+        .env("RUST_LOG", "info");
+    cmd
+}
+
+fn checkout(root: &Path) -> Result<()> {
+    git(root, &["init", "--bare", "--initial-branch=main", "remote"])?;
+    git(
+        root,
+        &["clone", root.join("remote").to_str().unwrap(), "local"],
+    )?;
+    let local = root.join("local");
+    fs::write(local.join("file"), "initial")?;
+    git(&local, &["add", "file"])?;
+    git(&local, &["commit", "-m", "initial"])?;
+    git(&local, &["push", "-u", "origin", "main"])?;
+    fs::write(
+        root.join("config.toml"),
+        format!(
+            "[[repositories]]\npath = {:?}\nuri = {:?}\n",
+            local,
+            root.join("remote")
+        ),
+    )?;
+    Ok(())
+}
+
+fn check_ignored_collision(diverged: bool) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    checkout(root)?;
+    git(root, &["clone", "remote", "other"])?;
+    let other = root.join("other");
+    fs::write(other.join("notes"), "incoming")?;
+    git(&other, &["add", "notes"])?;
+    git(&other, &["commit", "-m", "incoming"])?;
+    git(&other, &["push"])?;
+    let local = root.join("local");
+    if diverged {
+        git(&local, &["commit", "--allow-empty", "-m", "independent"])?;
+    }
+    let before = git(&local, &["rev-parse", "HEAD"])?;
+    fs::write(local.join(".git/info/exclude"), "notes\n")?;
+    fs::write(local.join("notes"), "private")?;
+    let _service = Service(
+        watch_command(&root.join("config.toml"))
+            .arg("watch")
+            .stdout(Stdio::null())
+            .spawn()?,
+    );
+    wait_for("report collision", || {
+        fs::read_to_string(root.join("errors.log")).is_ok_and(|log| log.contains("notes"))
+    });
+    assert_eq!(fs::read_to_string(local.join("notes"))?, "private");
+    assert_eq!(git(&local, &["rev-parse", "HEAD"])?, before);
+    Ok(())
+}
+
+#[test]
+fn service_preserves_ignored_files_on_fast_forward() -> Result<()> {
+    check_ignored_collision(false)
+}
+
+#[test]
+fn service_preserves_ignored_files_on_three_way_merge() -> Result<()> {
+    check_ignored_collision(true)
+}
+
+#[test]
+fn preview_leaves_config_status_and_log_untouched() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let config = root.join("config.toml");
+    let snapshot = config.with_added_extension("status.json");
+    let log = root.join("errors.log");
+    let output = root.join("output");
+    fs::write(&config, "# original")?;
+    fs::write(&snapshot, "active")?;
+    fs::write(&log, "previous error")?;
+    let _preview = Service(
+        watch_command(&config)
+            .args(["watch", "--dry-run"])
+            .stdout(fs::File::create(&output)?)
+            .spawn()?,
+    );
+    wait_for("preview loaded config", || {
+        fs::read_to_string(&output).is_ok_and(|text| text.contains("Waiting for repositories"))
+    });
+    assert_eq!(fs::read_to_string(config)?, "# original");
+    assert_eq!(fs::read_to_string(snapshot)?, "active");
+    assert_eq!(fs::read_to_string(log)?, "previous error");
+    Ok(())
+}
+
+#[test]
+fn event_only_watch_rechecks_push_url_after_startup() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    checkout(root)?;
+    git(root, &["clone", "--bare", "remote", "other"])?;
+    let local = root.join("local");
+    let output = root.join("output");
+    let _watch = Service(
+        watch_command(&root.join("config.toml"))
+            .arg(&local)
+            .args([
+                "watch",
+                "--interval",
+                "0",
+                "--min-interval",
+                "0",
+                "--debounce",
+                "0.05",
+            ])
+            .stdout(fs::File::create(&output)?)
+            .spawn()?,
+    );
+    let logged = |msg: &str| fs::read_to_string(&output).is_ok_and(|s| s.contains(msg));
+    wait_for("initial sync", || logged("Sync completed successfully"));
+    git(
+        &local,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            root.join("other").to_str().unwrap(),
+        ],
+    )?;
+    fs::write(local.join("file"), "edited")?;
+    wait_for("destination check on event", || logged("TOML address"));
+    assert_eq!(git(&root.join("other"), &["show", "main:file"])?, "initial");
+    assert_eq!(git(&local, &["show", "HEAD:file"])?, "initial");
+    Ok(())
+}

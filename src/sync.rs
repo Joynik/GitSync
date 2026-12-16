@@ -1082,6 +1082,41 @@ impl RepositorySynchronizer {
         Ok(())
     }
 
+    // Git's three-way merge can overwrite ignored files even with --no-overwrite-ignore.
+    // Check incoming additions and any file blocking their parent directories.
+    fn check_incoming_paths(&self) -> Result<()> {
+        let local = self.repo.head()?.peel_to_tree()?;
+        let remote = self.remote_branch("main")?.get().peel_to_tree()?;
+        let diff = self
+            .repo
+            .diff_tree_to_tree(Some(&local), Some(&remote), None)?;
+        for delta in diff.deltas().filter(|d| d.status() == git2::Delta::Added) {
+            let path = delta
+                .new_file()
+                .path()
+                .ok_or_else(|| SyncError::Other("Cannot determine incoming file path".into()))?;
+            let mut part = PathBuf::new();
+            for component in path.components() {
+                part.push(component);
+                match fs::symlink_metadata(self._repo_path.join(&part)) {
+                    Ok(meta) if part != path && meta.is_dir() => continue,
+                    Ok(_) if local.get_path(&part).is_ok() && part != path => break,
+                    Ok(_) => {
+                        return Err(SyncError::ManualInterventionRequired {
+                            reason: format!(
+                                "Move the local file or directory '{}' before merging origin/main",
+                                part.display()
+                            ),
+                        })
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Synchronize a configured checkout without rebasing or creating fallback branches.
     pub(crate) fn sync_managed_main(&mut self, uri: &str) -> Result<()> {
         if self.repo.state() == git2::RepositoryState::Merge {
@@ -1155,6 +1190,7 @@ impl RepositorySynchronizer {
             SyncState::Equal => Ok(()),
             SyncState::Ahead(_) => self.push(),
             SyncState::Behind(_) | SyncState::Diverged { .. } => {
+                self.check_incoming_paths()?;
                 let mut command = std::process::Command::new("git");
                 command.current_dir(&self._repo_path);
                 let has_identity = std::process::Command::new("git")
@@ -1173,7 +1209,13 @@ impl RepositorySynchronizer {
                     ]);
                 }
                 let output = command
-                    .args(["merge", "--ff", "--no-edit", "origin/main"])
+                    .args([
+                        "merge",
+                        "--ff",
+                        "--no-edit",
+                        "--no-overwrite-ignore",
+                        "origin/main",
+                    ])
                     .output()?;
                 if output.status.success() {
                     self.push()

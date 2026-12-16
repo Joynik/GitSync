@@ -205,10 +205,16 @@ pub enum ServiceSyncEvent<'a> {
 
 type SyncObserver = dyn Fn(ServiceSyncEvent<'_>) + Send + Sync;
 
+#[derive(Clone)]
+enum WatchTarget {
+    Branch(Option<String>),
+    ManagedMain(String),
+}
+
 /// Manages file system watching and automatic synchronization.
 pub struct WatchManager {
     service_observer: Option<Box<SyncObserver>>,
-    managed_uri: Option<String>,
+    target: WatchTarget,
     repo_path: String,
     sync_config: SyncConfig,
     watch_config: WatchConfig,
@@ -373,7 +379,7 @@ impl WatchManager {
 
         Self {
             service_observer: None,
-            managed_uri: None,
+            target: WatchTarget::Branch(None),
             repo_path: expanded,
             sync_config,
             watch_config,
@@ -435,7 +441,9 @@ impl WatchManager {
         managed_uri: Option<String>,
         observer: impl Fn(ServiceSyncEvent<'_>) + Send + Sync + 'static,
     ) -> Self {
-        self.managed_uri = managed_uri;
+        if let Some(uri) = managed_uri {
+            self.target = WatchTarget::ManagedMain(uri);
+        }
         self.service_observer = Some(Box::new(observer));
         self
     }
@@ -562,16 +570,17 @@ impl WatchManager {
         let mut interval = time::interval(Duration::from_millis(tick_ms));
         interval.tick().await; // align first tick
 
-        let mut periodic_interval =
-            self.watch_config
-                .periodic_sync_interval_ms
-                .map(|interval_ms| {
-                    info!(
-                        "Periodic sync enabled (interval: {}s)",
-                        interval_ms as f64 / 1000.0
-                    );
-                    time::interval(Duration::from_millis(interval_ms))
-                });
+        let mut periodic_interval = self
+            .watch_config
+            .periodic_sync_interval_ms
+            .filter(|ms| *ms > 0)
+            .map(|interval_ms| {
+                info!(
+                    "Periodic sync enabled (interval: {}s)",
+                    interval_ms as f64 / 1000.0
+                );
+                time::interval(Duration::from_millis(interval_ms))
+            });
         if let Some(interval) = periodic_interval.as_mut() {
             interval.tick().await; // Skip first immediate tick
         }
@@ -1318,16 +1327,28 @@ impl WatchManager {
             // Perform sync in blocking task
             let repo_path = self.repo_path.clone();
             let sync_config = self.sync_config.clone();
-            let managed_uri = self.managed_uri.clone();
+            let target = self.target.clone();
 
             debug!("Spawning blocking sync task");
             match tokio::task::spawn_blocking(move || {
+                if let WatchTarget::Branch(Some(uri)) = &target {
+                    crate::provision::verify_remote(
+                        Path::new(&repo_path),
+                        &sync_config.remote_name,
+                        uri,
+                    )
+                    .map_err(|error| {
+                        SyncError::ManualInterventionRequired {
+                            reason: error.to_string(),
+                        }
+                    })?;
+                }
                 // Create synchronizer
                 let mut synchronizer =
                     RepositorySynchronizer::new_with_detected_branch(&repo_path, sync_config)?;
 
                 // Perform sync
-                if let Some(uri) = managed_uri {
+                if let WatchTarget::ManagedMain(uri) = target {
                     synchronizer.sync_managed_main(&uri)
                 } else {
                     synchronizer.sync(false)
@@ -1550,12 +1571,24 @@ impl SyncScheduler {
 pub async fn watch_with_periodic_sync(
     repo_path: impl AsRef<Path>,
     sync_config: SyncConfig,
+    watch_config: WatchConfig,
+    sync_interval_ms: Option<u64>,
+) -> Result<()> {
+    watch_with_remote(repo_path, sync_config, watch_config, sync_interval_ms, None).await
+}
+
+/// Watch the current branch and validate its configured destination on every sync.
+pub async fn watch_with_remote(
+    repo_path: impl AsRef<Path>,
+    sync_config: SyncConfig,
     mut watch_config: WatchConfig,
     sync_interval_ms: Option<u64>,
+    expected_uri: Option<String>,
 ) -> Result<()> {
     watch_config.periodic_sync_interval_ms = sync_interval_ms;
     let enable_tray = watch_config.enable_tray;
-    let manager = WatchManager::new(repo_path, sync_config, watch_config);
+    let mut manager = WatchManager::new(repo_path, sync_config, watch_config);
+    manager.target = WatchTarget::Branch(expected_uri);
     #[cfg(feature = "tray")]
     let manager = if enable_tray {
         match SuspensionStore::load_default() {

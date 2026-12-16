@@ -48,18 +48,20 @@ mise run build
 ./target/debug/gitsync /path/to/repo watch
 ```
 
-Only watch mode accepts `--dry-run`. Use `sync --check-only` to check readiness. When a repository
-has a configured `uri`, the selected remote must use that address for both fetch and push. GitSync
-compares the current branch with the same branch on that remote.
+Use `watch --interval 0` to disable periodic sync while keeping file events enabled. Only watch mode
+accepts `--dry-run`. Preview requires an existing repository or configuration. It leaves the
+configuration, service status and error log unchanged. Use `sync --check-only` to check readiness.
+When a repository has a configured `uri`, the selected remote must use that address for both fetch
+and push. GitSync compares the current branch with the same branch on that remote.
 
 Pass `--watch-path` once per repository-relative path to limit what watch mode monitors. Use
 `watch --help` for timing options.
 
 ## Configuration
 
-Watch mode creates `~/.config/gitsync/config.toml` if it is missing. This also applies when a
-service starts GitSync with no subcommand. Use `--config <path>` to use a different file, or run
-`gitsync init` to create the default file before starting GitSync.
+Outside preview mode, watch creates `~/.config/gitsync/config.toml` if it is missing. This also
+applies when a service starts GitSync with no subcommand. Use `--config <path>` to use a different
+file, or run `gitsync init` to create the default file before starting GitSync.
 
 The new file contains commented repository examples.
 
