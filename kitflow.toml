@@ -27,7 +27,7 @@ once = true
 path = ".gitignore"
 kind = "block"
 key = ""
-sha256 = "11f390ed5651be40b360774fdc55c7e111e20bbd74deceb849c944ff94c4a4ea"
+sha256 = "c3bc1091c6a689ee499bc904eaf70eee76095fdb49eab29970f2283351ff2d39"
 once = false
 
 [state.artifacts.env-example]
@@ -62,7 +62,7 @@ once = false
 path = "AGENTS.md"
 kind = "file"
 key = ""
-sha256 = "e60c3dc5315a7871c3256cd6dbf38b3277a0b1978d4c6376dcb2de22045783e2"
+sha256 = "ff6ef49fad877edf78652de9e4b074763bc87eac7bee0d36c7a49bc435f04d5a"
 once = false
 
 [state.artifacts.standards]
@@ -76,7 +76,7 @@ once = false
 path = "TOOLS.md"
 kind = "file"
 key = ""
-sha256 = "6a0d2aabe7afa8e3e0eaa158d327ac911c76ddb53dc1b91e3f7b784e8f3bc100"
+sha256 = "9a6e19a2b2d7c0b181e9f22aee078e5dd04f89fbf210f630433d8f79b32fc986"
 once = false
 
 [state.artifacts."defaults.base"]

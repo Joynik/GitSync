@@ -24,14 +24,14 @@ hostname = "0.4.2"
 image = { version = "0.25.10", default-features = false, features = ["png"], optional = true }
 jiff = "1.1.1"
 ksni = { version = "0.3.9", optional = true }
-notify = "9.0.0"
+notify = "9.0.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 shellexpand = "3.1.2"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["full"] }
 toml = "1.2.3"
-toml_edit = "0.25.21"
+toml_edit = "0.25.22"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 

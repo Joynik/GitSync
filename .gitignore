@@ -29,6 +29,9 @@ graphify-out/
 .beads-credential-key
 *.gate.lock*
 
+#Codegraph
+.codegraph/
+
 # Agents settings
 .agents/
 .codex/
