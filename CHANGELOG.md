@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.15.2 — 2026-12-23
+
 ### Fixed
 
 - Cancel active Git commands and hooks on Ctrl+C without logging a false sync failure.

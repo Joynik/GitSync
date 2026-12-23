@@ -1,6 +1,6 @@
 [package]
 name = "gitsync"
-version = "0.15.1"
+version = "0.15.2"
 edition = "2021"
 description = "Automatic git repository synchronization with file watching"
 readme = "README.md"
