@@ -36,7 +36,15 @@ impl EventFilter {
                 return false;
             };
             match repo.status_should_ignore(relative) {
-                Ok(ignored) => !ignored,
+                Ok(false) => true,
+                // Ignore rules do not apply to files already tracked in the index.
+                Ok(true) => repo
+                    .index()
+                    .and_then(|mut index| {
+                        index.read(false)?;
+                        Ok(index.get_path(relative, 0).is_some())
+                    })
+                    .unwrap_or(true),
                 Err(error) => {
                     debug!(%error, "Could not check ignore rules");
                     true

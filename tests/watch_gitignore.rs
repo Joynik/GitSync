@@ -66,3 +66,28 @@ async fn gitignored_files_not_synced() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn audit_tracked_file_matching_ignore_rule_triggers_push() -> Result<()> {
+    let setup = TestRepoSetup::new()?;
+    setup.commit_file("tracked.log", "initial", "tracked")?;
+    setup.commit_file(".gitignore", "*.log\n", "ignore")?;
+    setup.push()?;
+    let other = setup.create_second_clone("other")?;
+    let watch = Watch::start(
+        &setup,
+        SyncConfig::default(),
+        WatchConfig {
+            sync_on_start: false,
+            periodic_sync_interval_ms: None,
+            ..Default::default()
+        },
+        None,
+    )
+    .await?;
+    fs::write(setup.local_path.join("tracked.log"), "edited")?;
+    setup.wait_for_push(&other).await?;
+    setup.assert_file_content_in(&other, "tracked.log", "edited")?;
+    watch.stop().await;
+    Ok(())
+}
