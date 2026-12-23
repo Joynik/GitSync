@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Fixed
+
+- Cancel active Git commands and hooks on Ctrl+C without logging a false sync failure.
+- Keep the current branch and local changes available when Git cannot lock HEAD or save a pending
+  fallback push. Retry after the lock clears.
+- Keep fallback work available if replay fails. Retry an interrupted first push without sending
+  successful pushes twice or recreating previously published branches.
+- Recheck fallback conflicts after local commits and detect changes to tracked files even when they
+  match ignore rules.
+- Stop stalled Git and GitHub CLI commands after 120 seconds by default. Set
+  `GITSYNC_GIT_TIMEOUT_SECS` to a positive number of seconds to override the limit.
+
 ## 0.15.1 — 2026-12-17
 
 ### Fixed

@@ -653,3 +653,355 @@ fn fallback_return_preserves_independent_local_history() -> Result<()> {
     assert_eq!(before, git_rev_parse(&setup.local_path, "master")?);
     Ok(())
 }
+
+#[cfg(unix)]
+fn install_hook(setup: &TestRepoSetup, name: &str, script: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = setup.local_path.join(".git/hooks").join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{script}\n"))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn conflicting_checkout() -> Result<(TestRepoSetup, RepositorySynchronizer)> {
+    let setup = TestRepoSetup::new()?;
+    setup.commit_file("file", "base", "base")?;
+    setup.push()?;
+    let other = setup.create_second_clone("other")?;
+    setup.commit_file_in(&other, "file", "remote", "remote")?;
+    setup.push_from(&other)?;
+    setup.commit_file("file", "local", "local")?;
+    let sync = RepositorySynchronizer::new(
+        &setup.local_path,
+        SyncConfig {
+            conflict_branch: true,
+            target_branch: Some("master".into()),
+            ..Default::default()
+        },
+    )?;
+    Ok((setup, sync))
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_fallback_push_once() -> Result<()> {
+    let (setup, mut sync) = conflicting_checkout()?;
+    install_hook(&setup, "pre-push", "echo push >> .git/pushes")?;
+    sync.sync(false)?;
+    assert_eq!(
+        std::fs::read_to_string(setup.local_path.join(".git/pushes"))?,
+        "push\n"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_fallback_retry_after_restart() -> Result<()> {
+    let (setup, mut sync) = conflicting_checkout()?;
+    install_hook(&setup, "pre-push", "exit 1")?;
+    assert!(sync.sync(false).is_err());
+    let branch = setup.get_current_branch()?;
+    assert!(branch.starts_with("git-sync/"));
+    std::fs::remove_file(setup.local_path.join(".git/hooks/pre-push"))?;
+    let mut restarted = RepositorySynchronizer::new(
+        &setup.local_path,
+        SyncConfig {
+            conflict_branch: true,
+            target_branch: Some("master".into()),
+            ..Default::default()
+        },
+    )?;
+    restarted.sync(false)?;
+    assert_eq!(
+        git_rev_parse(&setup.remote_path, &branch)?,
+        git_rev_parse(&setup.local_path, "HEAD")?
+    );
+    Ok(())
+}
+
+#[test]
+fn audit_missing_identity_keeps_fallback_checked_out() -> Result<()> {
+    let (setup, _) = fallback_setup()?;
+    let other = setup.create_second_clone("other")?;
+    setup.commit_file_in(&other, "independent", "upstream", "remote")?;
+    setup.push_from(&other)?;
+    setup.commit_file("unique", "local", "local")?;
+    for key in ["user.name", "user.email"] {
+        run_git_command(&setup.local_path, &["config", "--unset", key])?;
+    }
+    std::fs::write(
+        setup.temp_dir.path().join("config.toml"),
+        "[defaults]\nconflict_branch=true\n",
+    )?;
+    let result = cli(&setup)
+        .env("HOME", setup.temp_dir.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", setup.temp_dir.path().join("empty"))
+        .arg(&setup.local_path)
+        .arg("sync")
+        .output()?;
+    assert!(!result.status.success(), "{result:?}");
+    assert_eq!(setup.get_current_branch()?, "git-sync/test");
+    setup.assert_file_content("unique", "local")?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_timeout_stops_hook_and_prevents_push() -> Result<()> {
+    let setup = TestRepoSetup::new()?;
+    setup.commit_file("file", "base", "base")?;
+    setup.push()?;
+    let before = git_rev_parse(&setup.remote_path, "master")?;
+    setup.commit_file("file", "edit", "edit")?;
+    install_hook(
+        &setup,
+        "pre-push",
+        "sleep 3; echo completed > .git/finished",
+    )?;
+    let output = cli(&setup)
+        .env("GITSYNC_GIT_TIMEOUT_SECS", "1")
+        .arg(&setup.local_path)
+        .arg("sync")
+        .output()?;
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("timed out"),
+        "{output:?}"
+    );
+    assert!(!setup.local_path.join(".git/finished").exists());
+    assert_eq!(git_rev_parse(&setup.remote_path, "master")?, before);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn external_commit_invalidates_failed_return_check() -> Result<()> {
+    let (setup, mut sync) = conflicting_checkout()?;
+    sync.sync(false)?;
+    sync.sync(false)?;
+    assert!(setup.get_current_branch()?.starts_with("git-sync/"));
+    run_git_command(
+        &setup.local_path,
+        &["merge", "-s", "ours", "--no-edit", "origin/master"],
+    )?;
+    sync.sync(false)?;
+    assert_eq!(setup.get_current_branch()?, "master");
+    setup.assert_file_content("file", "local")?;
+    Ok(())
+}
+
+#[test]
+fn deleted_remote_fallback_is_not_recreated() -> Result<()> {
+    let (setup, mut sync) = fallback_setup()?;
+    run_git_command(
+        &setup.local_path,
+        &["push", "origin", "--delete", "git-sync/test"],
+    )?;
+    assert!(matches!(
+        sync.sync(false),
+        Err(SyncError::RemoteBranchNotFound { .. })
+    ));
+    assert!(git_rev_parse(&setup.remote_path, "git-sync/test").is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn config_path_aliases_keep_first_match_and_cli_precedence() -> Result<()> {
+    use gitsync::{Config, ConfigLoader, RepositoryConfig};
+    let dir = tempfile::tempdir()?;
+    let alias = dir.path().join("alias");
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real)?;
+    std::os::unix::fs::symlink(&real, &alias)?;
+    let loader = ConfigLoader::from_config(Config {
+        repositories: vec![
+            RepositoryConfig {
+                path: alias,
+                branch: Some("first".into()),
+                ..Default::default()
+            },
+            RepositoryConfig {
+                path: real.clone(),
+                branch: Some("second".into()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    let sync = loader.to_sync_config(&real, Some(false), Some("cli".into()))?;
+    assert_eq!(sync.target_branch.as_deref(), Some("first"));
+    assert_eq!(sync.remote_name, "cli");
+    assert!(!sync.sync_new_files);
+    Ok(())
+}
+
+#[test]
+fn locked_target_keeps_fallback_index_and_worktree() -> Result<()> {
+    let (setup, mut sync) = fallback_setup()?;
+    let other = setup.create_second_clone("other")?;
+    setup.commit_file_in(&other, "incoming", "remote", "incoming")?;
+    setup.push_from(&other)?;
+    setup.commit_file("unique", "local", "local")?;
+    let before = git_rev_parse(&setup.local_path, "HEAD")?;
+    std::fs::write(setup.local_path.join(".git/refs/heads/master.lock"), "busy")?;
+    assert!(sync.sync(false).is_err());
+    assert_eq!(setup.get_current_branch()?, "git-sync/test");
+    assert_eq!(git_rev_parse(&setup.local_path, "HEAD")?, before);
+    assert!(!setup.local_path.join("incoming").exists());
+    setup.assert_file_content("unique", "local")?;
+    assert!(!sync.has_local_changes()?);
+    Ok(())
+}
+
+#[test]
+fn recovery_locked_head_restores_both_tips_and_retries() -> Result<()> {
+    let (setup, mut sync) = fallback_setup()?;
+    let other = setup.create_second_clone("other")?;
+    setup.commit_file_in(&other, "incoming", "remote", "incoming")?;
+    setup.push_from(&other)?;
+    setup.commit_file("unique", "local", "local")?;
+    let fallback = git_rev_parse(&setup.local_path, "HEAD")?;
+    let master = git_rev_parse(&setup.local_path, "master")?;
+    let lock = setup.local_path.join(".git/HEAD.lock");
+    std::fs::write(&lock, "busy")?;
+    assert!(sync.sync(false).is_err());
+    std::fs::remove_file(lock)?;
+    assert_eq!(setup.get_current_branch()?, "git-sync/test");
+    assert_eq!(git_rev_parse(&setup.local_path, "master")?, master);
+    assert_eq!(git_rev_parse(&setup.local_path, "HEAD")?, fallback);
+    assert!(!sync.has_local_changes()?);
+    sync.sync(false)?;
+    assert_eq!(setup.get_current_branch()?, "master");
+    setup.assert_file_content("unique", "local")?;
+    setup.assert_file_content("incoming", "remote")?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_config_lock_preserves_original_branch_and_retries() -> Result<()> {
+    let (setup, mut sync) = conflicting_checkout()?;
+    let before = git_rev_parse(&setup.local_path, "HEAD")?;
+    let lock = setup.local_path.join(".git/config.lock");
+    std::fs::write(&lock, "busy")?;
+    assert!(sync.sync(false).is_err());
+    std::fs::remove_file(lock)?;
+    assert_eq!(setup.get_current_branch()?, "master");
+    assert_eq!(git_rev_parse(&setup.local_path, "HEAD")?, before);
+    let repo = git2::Repository::open(&setup.local_path)?;
+    assert_eq!(repo.branches(Some(git2::BranchType::Local))?.count(), 1);
+    sync.sync(false)?;
+    let branch = setup.get_current_branch()?;
+    assert!(branch.starts_with("git-sync/"));
+    assert_eq!(git_rev_parse(&setup.remote_path, &branch)?, before);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_sigint_cancels_push_and_hook() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+    let setup = TestRepoSetup::new()?;
+    setup.commit_file("file", "base", "base")?;
+    setup.push()?;
+    let before = git_rev_parse(&setup.remote_path, "master")?;
+    setup.commit_file("file", "new", "change")?;
+    install_hook(
+        &setup,
+        "pre-push",
+        "echo $$ > .git/hook-pid\nsleep 3\ntouch .git/finished",
+    )?;
+    let mut child = cli(&setup)
+        .arg(&setup.local_path)
+        .arg("sync")
+        .process_group(0)
+        .spawn()?;
+    let pid_path = setup.local_path.join(".git/hook-pid");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let hook = loop {
+        if let Some(pid) = std::fs::read_to_string(&pid_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<libc::pid_t>().ok())
+        {
+            break pid;
+        }
+        if child.try_wait()?.is_some() || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("pre-push hook did not start");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // SAFETY: the test started the CLI in its own process group.
+    assert_eq!(
+        unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGINT) },
+        0
+    );
+    let status = child.wait()?;
+    assert_eq!(status.code(), Some(130));
+    // SAFETY: signal zero only checks whether the hook still exists.
+    while unsafe { libc::kill(hook, 0) } == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !setup.local_path.join(".git/finished").exists(),
+        "hook ran after SIGINT"
+    );
+    assert_eq!(git_rev_parse(&setup.remote_path, "master")?, before);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn service_sigint_does_not_report_sync_failure() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+    let setup = TestRepoSetup::new()?;
+    setup.commit_file("file", "base", "base")?;
+    setup.push()?;
+    setup.commit_file("file", "edit", "edit")?;
+    install_hook(&setup, "pre-push", "touch .git/pushing\nsleep 5")?;
+    let root = setup.temp_dir.path();
+    std::fs::write(
+        root.join("config.toml"),
+        format!(
+            "[[repositories]]\npath = {:?}\nwatch = true\n",
+            setup.local_path
+        ),
+    )?;
+    let mut child = cli(&setup)
+        .env("GIT_SYNC_NO_MENU", "1")
+        .env("RUST_LOG", "error")
+        .arg("watch")
+        .process_group(0)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !setup.local_path.join(".git/pushing").exists() {
+        if child.try_wait()?.is_some() || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("service did not reach pre-push");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // SAFETY: this child leads the test's isolated process group.
+    assert_eq!(
+        unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGINT) },
+        0
+    );
+    let output = child.wait_with_output()?;
+    assert_eq!(output.status.code(), Some(130));
+    assert_eq!(std::fs::read_to_string(root.join("errors.log"))?, "");
+    assert!(
+        output.stdout.is_empty() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+    Ok(())
+}

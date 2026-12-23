@@ -48,6 +48,10 @@ mise run build
 ./target/debug/gitsync /path/to/repo watch
 ```
 
+Each Git or GitHub CLI command has a 120-second timeout. Set `GITSYNC_GIT_TIMEOUT_SECS` to a
+positive whole number of seconds for slow networks, large clones or long-running hooks. On macOS and
+Linux, GitSync stops the command and its process group when the timeout expires.
+
 Use `watch --interval 0` to disable periodic sync while keeping file events enabled. Only watch mode
 accepts `--dry-run`. Preview requires an existing repository or configuration. It leaves the
 configuration, service status and error log unchanged. Use `sync --check-only` to check readiness.

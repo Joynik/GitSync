@@ -1,11 +1,8 @@
 use super::service_status::{self, ServiceIdentity};
-use super::{
-    configured_repositories_for_command, resolve_repo_watch_config, resolve_watch_interval_ms, Cli,
-    Commands,
-};
+use super::{configured_repositories_for_command, Cli};
 use anyhow::Result;
 use gitsync::watch::ServiceSyncEvent;
-use gitsync::{provision, ConfigLoader, SyncError, WatchConfig, WatchManager};
+use gitsync::{provision, ConfigLoader, SyncError, WatchManager};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -21,7 +18,7 @@ struct Journal(mpsc::Sender<JournalEvent>);
 enum JournalEvent {
     Update(PathBuf, RepositoryStatus),
     #[cfg(target_os = "macos")]
-    Started(PathBuf),
+    Syncing(PathBuf, bool),
     Clear(PathBuf),
     Retain(PathBuf, Vec<PathBuf>),
 }
@@ -145,9 +142,9 @@ impl JournalWriter {
                     messages.insert(path, status);
                 }
                 #[cfg(target_os = "macos")]
-                JournalEvent::Started(path) => {
+                JournalEvent::Syncing(path, syncing) => {
                     if let Some(status) = messages.get_mut(&path) {
-                        status.syncing = true;
+                        status.syncing = syncing;
                         self.publish_snapshot(&messages);
                     }
                     continue;
@@ -326,7 +323,10 @@ async fn run_session(
     let mut tray: Option<tokio::task::JoinHandle<()>> = None;
     let restart = loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => break false,
+            _ = tokio::signal::ctrl_c() => {
+                gitsync::command::cancel_commands();
+                break false;
+            }
             Some(result) = workers.join_next(), if !workers.is_empty() => {
                 if let Err(error) = result {
                     error!(%error, "Repository worker stopped unexpectedly");
@@ -380,13 +380,13 @@ async fn run_session(
                 while workers.join_next().await.is_some() {}
                 let (next_stop, receiver) = watch::channel(false);
                 stop = next_stop;
-                let paths = configured_repositories_for_command(&loader.load()?, &cli.command);
+                let paths = configured_repositories_for_command(loader.shared_config()?.as_ref(), &cli.command);
                 journal.send(JournalEvent::Retain(config_path.clone(), paths));
                 #[cfg(feature = "tray")]
                 let controls = start_workers(cli, &loader, &journal, receiver, &mut workers)?;
                 #[cfg(feature = "tray")]
                 if !controls.is_empty() {
-                    let icon = tray_options(cli).1;
+                    let icon = super::tray_options(cli).1;
                     tray = Some(tokio::spawn(async move {
                         if let Err(error) = gitsync::watch::run_aggregate_tray(controls, icon).await {
                             error!(%error, "Linux tray stopped");
@@ -473,20 +473,6 @@ type Controls = Vec<gitsync::watch::WatchControl>;
 #[cfg(not(feature = "tray"))]
 type Controls = ();
 
-#[cfg(feature = "tray")]
-fn tray_options(cli: &Cli) -> (bool, Option<String>) {
-    let (enabled, icon) = match &cli.command {
-        Some(Commands::Watch {
-            tray, tray_icon, ..
-        }) => (*tray, tray_icon.clone()),
-        _ => (false, None),
-    };
-    (
-        enabled || std::env::var_os("GIT_SYNC_TRAY").is_some(),
-        icon.or_else(|| std::env::var("GIT_SYNC_TRAY_ICON").ok()),
-    )
-}
-
 fn start_workers(
     cli: &Cli,
     loader: &ConfigLoader,
@@ -497,31 +483,14 @@ fn start_workers(
     #[cfg(feature = "tray")]
     let mut controls = Vec::new();
     #[cfg(feature = "tray")]
-    let tray_enabled = tray_options(cli).0;
+    let tray_enabled = super::tray_options(cli).0;
     #[cfg(feature = "tray")]
     let suspension = if tray_enabled {
         gitsync::runtime_state::SuspensionStore::load_default().ok()
     } else {
         None
     };
-    let config = loader.load()?;
-    let (interval, debounce, min_interval, no_initial_sync, watch_paths) = match &cli.command {
-        Some(Commands::Watch {
-            interval,
-            debounce,
-            min_interval,
-            no_initial_sync,
-            watch_paths,
-            ..
-        }) => (
-            *interval,
-            *debounce,
-            *min_interval,
-            *no_initial_sync,
-            watch_paths.as_slice(),
-        ),
-        _ => (None, None, None, false, &[][..]),
-    };
+    let config = loader.shared_config()?;
     let paths = configured_repositories_for_command(&config, &cli.command);
     if paths.is_empty() {
         info!("Waiting for repositories. Add a repository to the TOML configuration");
@@ -533,27 +502,15 @@ fn start_workers(
             continue;
         }
         let repository = loader.load_for_repo(&path)?;
-        let mut sync_config = loader.to_sync_config(&path, cli.new_files, cli.remote.clone())?;
+        let mut sync_config =
+            loader.sync_settings(&repository, cli.new_files, cli.remote.clone())?;
         if repository.uri.is_some() {
             sync_config.remote_name = "origin".into();
             sync_config.branch_name = "main".into();
             sync_config.target_branch = Some("main".into());
             sync_config.conflict_branch = false;
         }
-        let mut watch_config = resolve_repo_watch_config(
-            WatchConfig {
-                dry_run: cli.dry_run,
-                ..WatchConfig::default()
-            },
-            &config.defaults,
-            &repository,
-            debounce,
-            min_interval,
-            no_initial_sync,
-            watch_paths,
-        );
-        watch_config.periodic_sync_interval_ms =
-            resolve_watch_interval_ms(interval, repository.interval, config.defaults.sync_interval);
+        let watch_config = super::watch_settings(cli, &config.defaults, &repository);
         let journal = journal.clone();
         let name = repository.name.unwrap_or_else(|| {
             path.file_name()
@@ -569,7 +526,16 @@ fn start_workers(
             move |event| match event {
                 ServiceSyncEvent::Started => {
                     #[cfg(target_os = "macos")]
-                    observer.0.send(JournalEvent::Started(observer.1.clone()));
+                    observer
+                        .0
+                        .send(JournalEvent::Syncing(observer.1.clone(), true));
+                }
+                ServiceSyncEvent::Finished(Err(error)) if error.is_cancelled() => {
+                    // Keep earlier diagnostics intact. Cancellation is neither success nor failure.
+                    #[cfg(target_os = "macos")]
+                    observer
+                        .0
+                        .send(JournalEvent::Syncing(observer.1.clone(), false));
                 }
                 ServiceSyncEvent::Finished(result) => {
                     observer.0.sync_result(&observer.1, &observer.2, result);

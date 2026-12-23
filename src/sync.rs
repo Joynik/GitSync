@@ -1,5 +1,15 @@
+mod commit;
+mod merge;
+mod recovery;
+mod state;
 mod transport;
 
+enum RebaseOutcome {
+    Rebased,
+    FallbackPublished,
+}
+
+use crate::command::CommandTimeout;
 use crate::error::{Result, SyncError};
 use git2::{BranchType, MergeOptions, Oid, Repository, Status, StatusOptions};
 use jiff::ZonedDateTime;
@@ -123,7 +133,7 @@ pub struct RepositorySynchronizer {
     repo: Repository,
     config: SyncConfig,
     _repo_path: PathBuf,
-    fallback_state: FallbackState,
+    pub(crate) failed_return: Option<(Oid, Oid)>,
     transport: Arc<dyn GitTransport>,
 }
 
@@ -148,7 +158,7 @@ impl RepositorySynchronizer {
             repo,
             config,
             _repo_path: repo_path,
-            fallback_state: FallbackState::default(),
+            failed_return: None,
             transport,
         })
     }
@@ -168,289 +178,18 @@ impl RepositorySynchronizer {
     /// Create a new synchronizer with auto-detected branch and explicit git transport
     pub fn new_with_detected_branch_and_transport(
         repo_path: impl AsRef<Path>,
-        mut config: SyncConfig,
+        config: SyncConfig,
         transport: Arc<dyn GitTransport>,
     ) -> Result<Self> {
-        let repo_path = repo_path.as_ref().to_path_buf();
-        let repo = Repository::open(&repo_path).map_err(|_| SyncError::NotARepository {
-            path: repo_path.display().to_string(),
-        })?;
-
-        // Try to detect current branch
-        if let Ok(head) = repo.head() {
+        let mut sync = Self::new_with_transport(repo_path, config, transport)?;
+        if let Ok(head) = sync.repo.head() {
             if head.is_branch() {
                 if let Ok(branch_name) = head.shorthand() {
-                    config.branch_name = branch_name.to_string();
+                    sync.config.branch_name = branch_name.to_string();
                 }
             }
         }
-
-        Ok(Self {
-            repo,
-            config,
-            _repo_path: repo_path,
-            fallback_state: FallbackState::default(),
-            transport,
-        })
-    }
-
-    /// Get the current repository state
-    pub fn get_repository_state(&self) -> Result<RepositoryState> {
-        let state = self.operation_state()?;
-        if state != RepositoryState::Clean {
-            return Ok(state);
-        }
-        let mut options = StatusOptions::new();
-        options.include_untracked(true);
-        if self.repo.statuses(Some(&mut options))?.is_empty() {
-            Ok(RepositoryState::Clean)
-        } else {
-            Ok(RepositoryState::Dirty)
-        }
-    }
-
-    // Sync only needs to rule out pending operations before fetching.
-    fn operation_state(&self) -> Result<RepositoryState> {
-        // Check if HEAD is detached
-        match self.repo.head_detached() {
-            Ok(true) => return Ok(RepositoryState::DetachedHead),
-            Ok(false) => {}
-            // Unborn branches are valid in bootstrap flows.
-            Err(e) if e.code() == git2::ErrorCode::UnbornBranch => {}
-            Err(e) => return Err(e.into()),
-        }
-
-        // Check for various in-progress operations
-        let state = self.repo.state();
-        match state {
-            git2::RepositoryState::Clean => Ok(RepositoryState::Clean),
-            git2::RepositoryState::Merge => Ok(RepositoryState::Merging),
-            git2::RepositoryState::Rebase
-            | git2::RepositoryState::RebaseInteractive
-            | git2::RepositoryState::RebaseMerge => Ok(RepositoryState::Rebasing),
-            git2::RepositoryState::CherryPick | git2::RepositoryState::CherryPickSequence => {
-                Ok(RepositoryState::CherryPicking)
-            }
-            git2::RepositoryState::Revert | git2::RepositoryState::RevertSequence => {
-                Ok(RepositoryState::Reverting)
-            }
-            git2::RepositoryState::Bisect => Ok(RepositoryState::Bisecting),
-            git2::RepositoryState::ApplyMailbox | git2::RepositoryState::ApplyMailboxOrRebase => {
-                Ok(RepositoryState::ApplyingPatches)
-            }
-        }
-    }
-
-    /// Check if there are local changes that need to be committed
-    pub fn has_local_changes(&self) -> Result<bool> {
-        let mut status_opts = StatusOptions::new();
-        status_opts.include_untracked(self.config.sync_new_files);
-
-        let statuses = self.repo.statuses(Some(&mut status_opts))?;
-
-        for entry in statuses.iter() {
-            let status = entry.status();
-            let tracked_or_staged_changes = Status::WT_MODIFIED
-                | Status::WT_DELETED
-                | Status::WT_RENAMED
-                | Status::WT_TYPECHANGE
-                | Status::INDEX_MODIFIED
-                | Status::INDEX_DELETED
-                | Status::INDEX_RENAMED
-                | Status::INDEX_TYPECHANGE
-                | Status::INDEX_NEW;
-
-            if self.config.sync_new_files {
-                // Check for any changes including new files
-                if status.intersects(tracked_or_staged_changes | Status::WT_NEW) {
-                    return Ok(true);
-                }
-            } else {
-                // Only check for modifications to tracked files
-                if status.intersects(tracked_or_staged_changes) {
-                    return Ok(true);
-                }
-            }
-        }
-
-        Ok(false)
-    }
-
-    /// Check if there are unhandled file states that should prevent sync
-    pub fn check_unhandled_files(&self) -> Result<Option<UnhandledFileState>> {
-        let index = self.repo.index()?;
-        if let Some(conflict) = index.conflicts()?.next() {
-            let conflict = conflict?;
-            let entry = conflict.our.or(conflict.their).or(conflict.ancestor);
-            let path = entry
-                .map(|entry| String::from_utf8_lossy(&entry.path).into_owned())
-                .unwrap_or_else(|| "<unknown>".into());
-            return Ok(Some(UnhandledFileState::Conflicted { path }));
-        }
-
-        Ok(None)
-    }
-
-    /// Get the current branch name
-    pub fn get_current_branch(&self) -> Result<String> {
-        let head = match self.repo.head() {
-            Ok(head) => head,
-            Err(e) if e.code() == git2::ErrorCode::UnbornBranch => {
-                if let Some(branch) = self.unborn_head_branch_name()? {
-                    return Ok(branch);
-                }
-                if !self.config.branch_name.is_empty() {
-                    return Ok(self.config.branch_name.clone());
-                }
-                return Err(SyncError::Other(
-                    "Repository HEAD is unborn and branch name could not be determined".to_string(),
-                ));
-            }
-            Err(e) => return Err(e.into()),
-        };
-
-        if !head.is_branch() {
-            return Err(SyncError::DetachedHead);
-        }
-
-        let branch_name = head
-            .shorthand()
-            .map_err(|_| SyncError::Other("Could not get branch name".to_string()))?;
-
-        Ok(branch_name.to_string())
-    }
-
-    fn remote_branch(&self, branch: &str) -> std::result::Result<git2::Branch<'_>, git2::Error> {
-        self.repo.find_branch(
-            &format!("{}/{}", self.config.remote_name, branch),
-            BranchType::Remote,
-        )
-    }
-
-    /// Compare against the same remote and branch used by fetch and push.
-    pub fn get_sync_state(&self) -> Result<SyncState> {
-        if self.is_head_unborn()? {
-            return Ok(SyncState::NoUpstream);
-        }
-        let branch_name = self.get_current_branch()?;
-        let local_branch = self.repo.find_branch(&branch_name, BranchType::Local)?;
-        let upstream = match self.remote_branch(&branch_name) {
-            Ok(branch) => branch,
-            Err(e) if e.code() == git2::ErrorCode::NotFound => return Ok(SyncState::NoUpstream),
-            Err(e) => return Err(e.into()),
-        };
-
-        // Get the OIDs for comparison
-        let local_oid = local_branch
-            .get()
-            .target()
-            .ok_or_else(|| SyncError::Other("Could not get local branch OID".to_string()))?;
-        let upstream_oid = upstream
-            .get()
-            .target()
-            .ok_or_else(|| SyncError::Other("Could not get upstream branch OID".to_string()))?;
-
-        // If they're the same, we're in sync
-        if local_oid == upstream_oid {
-            return Ok(SyncState::Equal);
-        }
-
-        // Count commits ahead and behind
-        let (ahead, behind) = self.repo.graph_ahead_behind(local_oid, upstream_oid)?;
-
-        match (ahead, behind) {
-            (0, 0) => Ok(SyncState::Equal),
-            (a, 0) if a > 0 => Ok(SyncState::Ahead(a)),
-            (0, b) if b > 0 => Ok(SyncState::Behind(b)),
-            (a, b) if a > 0 && b > 0 => Ok(SyncState::Diverged {
-                ahead: a,
-                behind: b,
-            }),
-            _ => Ok(SyncState::Equal),
-        }
-    }
-
-    /// Auto-commit local changes
-    pub fn auto_commit(&self) -> Result<()> {
-        info!("Auto-committing local changes");
-
-        // Stage changes
-        let mut index = self.repo.index()?;
-
-        if self.config.sync_new_files {
-            // Add all changes including new files
-            //
-            // libgit2 can surface untracked nested repositories (e.g. git worktrees) as a
-            // directory path with a trailing slash like `.worktrees/foo/`. Those directory
-            // marker paths are not valid index paths, so attempting to add them fails with:
-            //   invalid path: '.../'; class=Index (10)
-            //
-            // Use an `add_all` callback to skip these directory markers, and (when they look
-            // like nested repos) skip their contents too.
-            let repo_root = self._repo_path.clone();
-            let mut nested_repo_prefixes: Vec<String> = Vec::new();
-            let mut cb = |path: &Path, _matched_spec: &[u8]| -> i32 {
-                let path_s = path.to_string_lossy();
-
-                // Skip anything under a nested git repo we already detected.
-                if nested_repo_prefixes.iter().any(|p| path_s.starts_with(p)) {
-                    return 1;
-                }
-
-                // Avoid ever attempting to add `.git` internals (for nested repos).
-                if path_s.contains("/.git/") || path_s.ends_with("/.git") {
-                    return 1;
-                }
-
-                // Skip directory markers (they are not valid index paths). If it looks like a
-                // nested git repo, remember the prefix so we skip its contents too.
-                if path_s.ends_with('/') {
-                    let no_slash = path_s.trim_end_matches('/');
-                    if repo_root.join(no_slash).join(".git").exists() {
-                        nested_repo_prefixes.push(format!("{}/", no_slash));
-                    }
-                    return 1;
-                }
-
-                0
-            };
-
-            index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, Some(&mut cb))?;
-        } else {
-            // Only update tracked files
-            index.update_all(["*"].iter(), None)?;
-        }
-
-        index.write()?;
-
-        // Prepare commit message
-        let message = if let Some(ref msg) = self.config.commit_message {
-            msg.replace("{hostname}", &hostname::get()?.to_string_lossy())
-                .replace(
-                    "{timestamp}",
-                    &ZonedDateTime::now()
-                        .strftime("%Y-%m-%d %I:%M:%S %p %:z")
-                        .to_string(),
-                )
-        } else {
-            format!(
-                "changes from {} on {}",
-                hostname::get()?.to_string_lossy(),
-                ZonedDateTime::now().strftime("%Y-%m-%d %I:%M:%S %p %:z")
-            )
-        };
-
-        match self
-            .transport
-            .commit(&self._repo_path, &message, self.config.skip_hooks)?
-        {
-            CommitOutcome::Created => info!("Created auto-commit: {}", message),
-            CommitOutcome::NoChanges => {
-                debug!("No changes to commit");
-            }
-        }
-
-        Ok(())
+        Ok(sync)
     }
 
     /// Fetch a specific branch from remote
@@ -464,7 +203,9 @@ impl RepositorySynchronizer {
             self.transport
                 .fetch_branch(&self._repo_path, &self.config.remote_name, branch)
         {
-            error!("Git fetch failed: {}", e);
+            if !e.is_cancelled() {
+                error!("Git fetch failed: {}", e);
+            }
             return Err(e);
         }
 
@@ -478,15 +219,15 @@ impl RepositorySynchronizer {
     /// Fetch from remote
     pub fn fetch(&self) -> Result<()> {
         let current_branch = self.get_current_branch()?;
-        self.fetch_branch(&current_branch)?;
-
-        // If we're on a fallback branch and have a target branch, also fetch that
-        if self.config.conflict_branch && self.is_on_fallback_branch()? {
+        if self.config.conflict_branch && current_branch.starts_with(FALLBACK_BRANCH_PREFIX) {
+            self.fetch_fallback(&current_branch)?;
             let target = self.get_target_branch()?;
             if target != current_branch {
                 // Never return to a stale target after a failed fetch.
                 self.fetch_branch(&target)?;
             }
+        } else {
+            self.fetch_branch(&current_branch)?;
         }
 
         Ok(())
@@ -505,463 +246,6 @@ impl RepositorySynchronizer {
             "Push completed successfully to remote: {}",
             self.config.remote_name
         );
-        Ok(())
-    }
-
-    /// Perform a fast-forward merge
-    pub fn fast_forward_merge(&self) -> Result<()> {
-        info!("Performing fast-forward merge");
-
-        let branch_name = self.get_current_branch()?;
-        let upstream = self.remote_branch(&branch_name)?;
-
-        let upstream_oid = upstream
-            .get()
-            .target()
-            .ok_or_else(|| SyncError::Other("Could not get upstream OID".to_string()))?;
-
-        // Update the working tree and index *before* moving the branch ref. If the
-        // checkout fails partway (ENOSPC, permissions, ...) the ref must stay where it
-        // was; otherwise the next cycle sees the stale tree as local changes and
-        // auto-commits a revert of everything upstream added.
-        let object = self.repo.find_object(upstream_oid, None)?;
-        let mut checkout_builder = git2::build::CheckoutBuilder::new();
-        checkout_builder.safe().overwrite_ignored(false);
-        self.repo
-            .checkout_tree(&object, Some(&mut checkout_builder))?;
-
-        // Fast-forward by moving the reference
-        let mut reference = self.repo.head()?;
-        reference.set_target(upstream_oid, "fast-forward merge")?;
-
-        // Update HEAD to point to the new commit
-        self.repo.set_head(&format!("refs/heads/{}", branch_name))?;
-
-        info!("Fast-forward merge completed - working tree updated");
-        Ok(())
-    }
-
-    /// Perform a rebase
-    pub fn rebase(&self) -> Result<()> {
-        info!("Performing rebase");
-
-        let branch_name = self.get_current_branch()?;
-        let local_branch = self.repo.find_branch(&branch_name, BranchType::Local)?;
-        let upstream = self.remote_branch(&branch_name)?;
-
-        let upstream_commit = upstream.get().peel_to_commit()?;
-        let local_commit = local_branch.get().peel_to_commit()?;
-
-        // Find merge base
-        let merge_base = self
-            .repo
-            .merge_base(local_commit.id(), upstream_commit.id())?;
-        let _merge_base_commit = self.repo.find_commit(merge_base)?;
-
-        // Create signature
-        let sig = self.repo.signature()?;
-
-        // Get annotated commits from references
-        let local_annotated = self
-            .repo
-            .reference_to_annotated_commit(local_branch.get())?;
-        let upstream_annotated = self.repo.reference_to_annotated_commit(upstream.get())?;
-
-        // Start rebase
-        let mut rebase = self.repo.rebase(
-            Some(&local_annotated),
-            Some(&upstream_annotated),
-            None,
-            None,
-        )?;
-
-        if !self.apply_rebase(&mut rebase, &sig)? {
-            warn!("Conflicts detected during rebase");
-
-            // If conflict_branch is enabled, create a fallback branch
-            if self.config.conflict_branch {
-                return self.handle_conflict_with_fallback();
-            }
-
-            return Err(SyncError::ManualInterventionRequired {
-                reason: "Rebase conflicts detected. Please resolve manually.".to_string(),
-            });
-        }
-
-        // Finish the rebase
-        rebase.finish(Some(&sig))?;
-
-        info!("Rebase completed successfully - working tree updated");
-        Ok(())
-    }
-
-    /// Apply every operation of an in-progress rebase, skipping commits whose
-    /// changes are already upstream. Returns `Ok(false)` on conflicts. On
-    /// conflicts or errors the rebase is aborted, so it is never left in
-    /// progress with a detached HEAD.
-    fn apply_rebase(
-        &self,
-        rebase: &mut git2::Rebase<'_>,
-        sig: &git2::Signature<'_>,
-    ) -> Result<bool> {
-        let result = (|| -> Result<bool> {
-            while let Some(operation) = rebase.next() {
-                let operation = operation?;
-
-                if self.repo.index()?.has_conflicts() {
-                    return Ok(false);
-                }
-
-                match rebase.commit(None, sig, None) {
-                    Ok(_) => {}
-                    Err(e) if e.code() == git2::ErrorCode::Applied => {
-                        info!(
-                            "Skipping commit {} during rebase: already applied upstream",
-                            operation.id()
-                        );
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            Ok(true)
-        })();
-
-        if !matches!(result, Ok(true)) {
-            if let Err(e) = rebase.abort() {
-                warn!("Failed to abort rebase: {}", e);
-            }
-        }
-        result
-    }
-
-    /// Detect the repository's default branch
-    pub fn detect_default_branch(&self) -> Result<String> {
-        let remote = &self.config.remote_name;
-        if let Ok(reference) = self
-            .repo
-            .find_reference(&format!("refs/remotes/{remote}/HEAD"))
-        {
-            if let Some(name) = reference
-                .symbolic_target()?
-                .and_then(|name| name.strip_prefix(&format!("refs/remotes/{remote}/")))
-            {
-                return Ok(name.to_string());
-            }
-        }
-        for branch in ["main", "master"] {
-            if self.remote_branch(branch).is_ok() {
-                return Ok(branch.to_string());
-            }
-        }
-        for branch in ["main", "master"] {
-            if self.repo.find_branch(branch, BranchType::Local).is_ok() {
-                return Ok(branch.to_string());
-            }
-        }
-
-        // Last resort: use current branch
-        self.get_current_branch()
-    }
-
-    /// Get the target branch (the branch we want to be on)
-    pub fn get_target_branch(&self) -> Result<String> {
-        if let Some(ref target) = self.config.target_branch {
-            if !target.is_empty() {
-                return Ok(target.clone());
-            }
-        }
-        self.detect_default_branch()
-    }
-
-    /// Check if we're currently on a fallback branch
-    pub fn is_on_fallback_branch(&self) -> Result<bool> {
-        let current = self.get_current_branch()?;
-        Ok(current.starts_with(FALLBACK_BRANCH_PREFIX))
-    }
-
-    /// Generate a fallback branch name
-    fn generate_fallback_branch_name() -> String {
-        let hostname = hostname::get()
-            .map(|h| h.to_string_lossy().to_string())
-            .unwrap_or_else(|_| "unknown".to_string());
-        let timestamp = ZonedDateTime::now().strftime("%Y-%m-%d-%H%M%S");
-        format!("{}{}-{}", FALLBACK_BRANCH_PREFIX, hostname, timestamp)
-    }
-
-    /// Create and switch to a fallback branch
-    pub fn create_fallback_branch(&self) -> Result<String> {
-        let branch_name = Self::generate_fallback_branch_name();
-        info!("Creating fallback branch: {}", branch_name);
-
-        // Get current HEAD commit
-        let head_commit = self.repo.head()?.peel_to_commit()?;
-
-        // Create the new branch
-        self.repo
-            .branch(&branch_name, &head_commit, false)
-            .map_err(|e| SyncError::Other(format!("Failed to create fallback branch: {}", e)))?;
-
-        // Checkout the new branch
-        let refname = format!("refs/heads/{}", branch_name);
-        self.repo.set_head(&refname)?;
-
-        info!("Switched to fallback branch: {}", branch_name);
-        Ok(branch_name)
-    }
-
-    /// Push a branch to remote (used for fallback branches)
-    pub fn push_branch(&self, branch_name: &str) -> Result<()> {
-        info!("Pushing branch {} to remote", branch_name);
-
-        self.transport.push_branch_upstream(
-            &self._repo_path,
-            &self.config.remote_name,
-            branch_name,
-        )?;
-
-        info!("Successfully pushed branch {} to remote", branch_name);
-        Ok(())
-    }
-
-    /// Check if merging target branch into current HEAD would succeed (in-memory, no working tree changes)
-    pub fn can_merge_cleanly(&self, target_branch: &str) -> Result<bool> {
-        // Get the target branch reference
-        let target_ref = format!("refs/remotes/{}/{}", self.config.remote_name, target_branch);
-        let target_reference = self.repo.find_reference(&target_ref).map_err(|e| {
-            SyncError::Other(format!(
-                "Failed to find target branch {}: {}",
-                target_branch, e
-            ))
-        })?;
-        let target_commit = target_reference.peel_to_commit()?;
-
-        // Get current HEAD
-        let head_commit = self.repo.head()?.peel_to_commit()?;
-
-        // Check if we're already ancestors (fast-forward possible)
-        if self
-            .repo
-            .graph_descendant_of(target_commit.id(), head_commit.id())?
-        {
-            debug!(
-                "Target branch {} is descendant of current HEAD, clean merge possible",
-                target_branch
-            );
-            return Ok(true);
-        }
-
-        // Perform in-memory merge to check for conflicts
-        let merge_opts = MergeOptions::new();
-        let index = self
-            .repo
-            .merge_commits(&head_commit, &target_commit, Some(&merge_opts))
-            .map_err(|e| SyncError::Other(format!("Failed to perform merge check: {}", e)))?;
-
-        let has_conflicts = index.has_conflicts();
-        debug!("In-memory merge check: has_conflicts={}", has_conflicts);
-
-        Ok(!has_conflicts)
-    }
-
-    /// Get the OID of the target branch on remote
-    fn get_target_branch_oid(&self, target_branch: &str) -> Result<Oid> {
-        let target_ref = format!("refs/remotes/{}/{}", self.config.remote_name, target_branch);
-        let reference = self.repo.find_reference(&target_ref)?;
-        reference
-            .target()
-            .ok_or_else(|| SyncError::Other("Target branch has no OID".to_string()))
-    }
-
-    /// Attempt to return to the target branch from a fallback branch
-    pub fn try_return_to_target(&mut self) -> Result<bool> {
-        if !self.is_on_fallback_branch()? {
-            return Ok(false);
-        }
-
-        let target_branch = self.get_target_branch()?;
-        info!(
-            "On fallback branch, checking if we can return to {}",
-            target_branch
-        );
-
-        // Get current target branch OID
-        let target_oid = match self.get_target_branch_oid(&target_branch) {
-            Ok(oid) => oid,
-            Err(e) => {
-                warn!("Could not find target branch {}: {}", target_branch, e);
-                return Ok(false);
-            }
-        };
-
-        // Check if target has moved since last check
-        if let Some(last_checked) = self.fallback_state.last_checked_target_oid {
-            if last_checked == target_oid {
-                debug!(
-                    "Target branch {} hasn't changed since last check, skipping merge check",
-                    target_branch
-                );
-                return Ok(false);
-            }
-        }
-
-        // Target has moved, check if we can merge cleanly
-        if !self.can_merge_cleanly(&target_branch)? {
-            info!(
-                "Cannot cleanly merge {} into current branch, staying on fallback",
-                target_branch
-            );
-            self.fallback_state.last_checked_target_oid = Some(target_oid);
-            return Ok(false);
-        }
-
-        info!(
-            "Clean merge possible, returning to target branch {}",
-            target_branch
-        );
-
-        // Get current branch commits that need to be rebased onto target
-        let current_branch = self.get_current_branch()?;
-        let current_oid = self
-            .repo
-            .head()?
-            .target()
-            .ok_or_else(|| SyncError::Other("Current HEAD has no OID".to_string()))?;
-
-        // Find merge base between our fallback branch and target
-        let merge_base = self.repo.merge_base(current_oid, target_oid)?;
-
-        // Check if we have commits to rebase
-        let (ahead, _) = self.repo.graph_ahead_behind(current_oid, merge_base)?;
-        let has_commits_to_rebase = ahead > 0;
-
-        // Checkout target branch
-        let target_ref = format!("refs/heads/{}", target_branch);
-
-        let local_target = match self.repo.find_reference(&target_ref) {
-            Ok(local) => {
-                let oid = local.peel_to_commit()?.id();
-                // A conflict normally leaves the original tip on the fallback branch.
-                if oid != target_oid
-                    && oid != current_oid
-                    && !self.repo.graph_descendant_of(target_oid, oid)?
-                    && !self.repo.graph_descendant_of(current_oid, oid)?
-                {
-                    return Err(SyncError::ManualInterventionRequired {
-                        reason: format!("Local {target_branch} has unpublished commits. Reconcile them before returning from {current_branch}"),
-                    });
-                }
-                Some((local, oid))
-            }
-            Err(e) if e.code() == git2::ErrorCode::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
-
-        // A checkout conflict must leave both branch tips intact.
-        let target_commit = self.repo.find_commit(target_oid)?;
-        let mut checkout_builder = git2::build::CheckoutBuilder::new();
-        checkout_builder.safe().overwrite_ignored(false);
-        self.repo
-            .checkout_tree(target_commit.as_object(), Some(&mut checkout_builder))?;
-        if let Some((mut local, oid)) = local_target {
-            if oid != target_oid {
-                local.set_target(target_oid, "git-sync: updating target branch before return")?;
-            }
-        } else {
-            self.repo.branch(&target_branch, &target_commit, false)?;
-        }
-        self.repo.set_head(&target_ref)?;
-
-        if has_commits_to_rebase {
-            info!(
-                "Rebasing {} commits from {} onto {}",
-                ahead, current_branch, target_branch
-            );
-
-            // We need to rebase our commits from the fallback branch onto target
-            // Get the commits from the fallback branch
-            let fallback_ref = format!("refs/heads/{}", current_branch);
-            let fallback_reference = self.repo.find_reference(&fallback_ref)?;
-            let fallback_annotated = self
-                .repo
-                .reference_to_annotated_commit(&fallback_reference)?;
-
-            let target_reference = self.repo.find_reference(&target_ref)?;
-            let target_annotated = self.repo.reference_to_annotated_commit(&target_reference)?;
-
-            let sig = self.repo.signature()?;
-
-            // Start rebase
-            let mut rebase = self.repo.rebase(
-                Some(&fallback_annotated),
-                Some(&target_annotated),
-                None,
-                None,
-            )?;
-
-            if !self.apply_rebase(&mut rebase, &sig)? {
-                warn!("Conflicts during rebase back to target, aborting");
-                // Switch back to fallback branch
-                self.repo.checkout_tree(
-                    fallback_reference.peel_to_commit()?.as_object(),
-                    Some(&mut checkout_builder),
-                )?;
-                self.repo.set_head(&fallback_ref)?;
-                self.fallback_state.last_checked_target_oid = Some(target_oid);
-                return Ok(false);
-            }
-
-            rebase.finish(Some(&sig))?;
-
-            // finish() leaves HEAD on the rebased fallback branch; move the
-            // target branch there and switch to it.
-            let rebased_oid = self
-                .repo
-                .head()?
-                .target()
-                .ok_or_else(|| SyncError::Other("Rebased HEAD has no OID".to_string()))?;
-            self.repo.reference(
-                &target_ref,
-                rebased_oid,
-                true,
-                "git-sync: return to target branch",
-            )?;
-            self.repo.set_head(&target_ref)?;
-        }
-
-        // Clear fallback state
-        self.fallback_state.last_checked_target_oid = None;
-
-        info!("Successfully returned to target branch {}", target_branch);
-        Ok(true)
-    }
-
-    /// Handle a rebase conflict by creating a fallback branch (when conflict_branch is enabled)
-    fn handle_conflict_with_fallback(&self) -> Result<()> {
-        if !self.config.conflict_branch {
-            return Err(SyncError::ManualInterventionRequired {
-                reason: "Rebase conflicts detected. Please resolve manually.".to_string(),
-            });
-        }
-
-        info!("Conflict detected with conflict_branch enabled, creating fallback branch");
-
-        // Create fallback branch from current state
-        let fallback_branch = self.create_fallback_branch()?;
-
-        // Commit any uncommitted changes on the fallback branch
-        if self.has_local_changes()? {
-            self.auto_commit()?;
-        }
-
-        // Push the fallback branch
-        self.push_branch(&fallback_branch)?;
-
-        info!(
-            "Switched to fallback branch {} due to conflicts. \
-             Will automatically return to target branch when conflicts are resolved.",
-            fallback_branch
-        );
-
         Ok(())
     }
 
@@ -1019,7 +303,7 @@ impl RepositorySynchronizer {
         // Save edits on their original branch before attempting any checkout.
         if self.has_local_changes()? {
             self.auto_commit()?;
-            self.fallback_state.last_checked_target_oid = None;
+            self.failed_return = None;
         }
 
         // If we're on a fallback branch and conflict_branch is enabled,
@@ -1048,8 +332,9 @@ impl RepositorySynchronizer {
             }
             SyncState::Diverged { .. } => {
                 info!("Branches have diverged, rebasing");
-                self.rebase()?;
-                self.push()?;
+                if matches!(self.rebase_current()?, RebaseOutcome::Rebased) {
+                    self.push()?;
+                }
             }
             SyncState::NoUpstream => {
                 // If we're on a fallback branch that doesn't have upstream yet, push it
@@ -1080,197 +365,5 @@ impl RepositorySynchronizer {
 
         info!("Sync completed successfully");
         Ok(())
-    }
-
-    // Git's three-way merge can overwrite ignored files even with --no-overwrite-ignore.
-    // Check incoming additions and any file blocking their parent directories.
-    fn check_incoming_paths(&self) -> Result<()> {
-        let local = self.repo.head()?.peel_to_tree()?;
-        let remote = self.remote_branch("main")?.get().peel_to_tree()?;
-        let diff = self
-            .repo
-            .diff_tree_to_tree(Some(&local), Some(&remote), None)?;
-        for delta in diff.deltas().filter(|d| d.status() == git2::Delta::Added) {
-            let path = delta
-                .new_file()
-                .path()
-                .ok_or_else(|| SyncError::Other("Cannot determine incoming file path".into()))?;
-            let mut part = PathBuf::new();
-            for component in path.components() {
-                part.push(component);
-                match fs::symlink_metadata(self._repo_path.join(&part)) {
-                    Ok(meta) if part != path && meta.is_dir() => continue,
-                    Ok(_) if local.get_path(&part).is_ok() && part != path => break,
-                    Ok(_) => {
-                        return Err(SyncError::ManualInterventionRequired {
-                            reason: format!(
-                                "Move the local file or directory '{}' before merging origin/main",
-                                part.display()
-                            ),
-                        })
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-                    Err(error) => return Err(error.into()),
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Synchronize a configured checkout without rebasing or creating fallback branches.
-    pub(crate) fn sync_managed_main(&mut self, uri: &str) -> Result<()> {
-        if self.repo.state() == git2::RepositoryState::Merge {
-            if let Some(error) = self.managed_merge_conflict()? {
-                return Err(error);
-            }
-            return Err(SyncError::ManualInterventionRequired {
-                reason:
-                    "Finish the pending merge with git commit, or cancel with git merge --abort"
-                        .into(),
-            });
-        }
-        if self.repo.state() != git2::RepositoryState::Clean || self.get_current_branch()? != "main"
-        {
-            return Err(SyncError::ManualInterventionRequired {
-                reason: "Run git status, finish any pending Git operation, and switch to main"
-                    .into(),
-            });
-        }
-
-        if self.repo.index()?.has_conflicts() {
-            return Err(SyncError::ManualInterventionRequired {
-                reason: "Run git status and resolve the unmerged files before synchronizing".into(),
-            });
-        }
-
-        crate::provision::verify_origin(&self._repo_path, uri).map_err(|_| {
-            SyncError::ManualInterventionRequired {
-                reason: "origin no longer matches the TOML address. Check git remote -v".into(),
-            }
-        })?;
-        let config = self.repo.config()?;
-        if config.get_string("branch.main.remote").as_deref().ok() != Some("origin")
-            || config.get_string("branch.main.merge").as_deref().ok() != Some("refs/heads/main")
-        {
-            return Err(SyncError::ManualInterventionRequired {
-                reason: "main no longer tracks origin/main. Check git branch -vv".into(),
-            });
-        }
-
-        let upstream_exists = match self
-            .transport
-            .fetch_branch(&self._repo_path, "origin", "main")
-        {
-            Ok(()) => true,
-            Err(SyncError::RemoteBranchNotFound { .. })
-                if self
-                    .repo
-                    .find_reference("refs/remotes/origin/main")
-                    .is_err() =>
-            {
-                false
-            }
-            Err(error) => return Err(error),
-        };
-        if upstream_exists && self.is_head_unborn()? {
-            return Err(SyncError::ManualInterventionRequired {
-                reason: "Local main has no commits but origin/main has history. Clone into an empty folder".into(),
-            });
-        }
-        if self.has_local_changes()? {
-            self.auto_commit()?;
-        }
-        if !upstream_exists {
-            if !self.is_head_unborn()? {
-                self.push_branch("main")?;
-            }
-            return Ok(());
-        }
-        match self.get_sync_state()? {
-            SyncState::Equal => Ok(()),
-            SyncState::Ahead(_) => self.push(),
-            SyncState::Behind(_) | SyncState::Diverged { .. } => {
-                self.check_incoming_paths()?;
-                let mut command = std::process::Command::new("git");
-                command.current_dir(&self._repo_path);
-                let has_identity = std::process::Command::new("git")
-                    .args(["var", "GIT_COMMITTER_IDENT"])
-                    .current_dir(&self._repo_path)
-                    .output()?
-                    .status
-                    .success();
-                if !has_identity {
-                    let (name, email) = CommandGitTransport::fallback_commit_identity();
-                    command.args([
-                        "-c",
-                        &format!("user.name={name}"),
-                        "-c",
-                        &format!("user.email={email}"),
-                    ]);
-                }
-                let output = command
-                    .args([
-                        "merge",
-                        "--ff",
-                        "--no-edit",
-                        "--no-overwrite-ignore",
-                        "origin/main",
-                    ])
-                    .output()?;
-                if output.status.success() {
-                    self.push()
-                } else {
-                    match self.managed_merge_conflict()? {
-                        Some(error) => Err(error),
-                        None => Err(SyncError::ManualInterventionRequired {
-                            reason: "Git could not merge origin/main. Run git status and git merge origin/main to inspect the failure".into(),
-                        }),
-                    }
-                }
-            }
-            SyncState::NoUpstream => Err(SyncError::NoRemoteConfigured {
-                branch: "main".into(),
-            }),
-        }
-    }
-
-    fn managed_merge_conflict(&self) -> Result<Option<SyncError>> {
-        let mut paths = std::collections::BTreeSet::new();
-        let mut index = self.repo.index()?;
-        index.read(true)?;
-        for conflict in index.conflicts()? {
-            let conflict = conflict?;
-            for entry in [conflict.ancestor, conflict.our, conflict.their]
-                .into_iter()
-                .flatten()
-            {
-                paths.insert(String::from_utf8_lossy(&entry.path).into_owned());
-            }
-        }
-        Ok((!paths.is_empty()).then(|| SyncError::MergeConflict {
-            paths: paths.into_iter().collect(),
-        }))
-    }
-
-    /// Returns true when HEAD points at an unborn branch (no commit yet).
-    fn is_head_unborn(&self) -> Result<bool> {
-        match self.repo.head() {
-            Ok(head) => match head.peel_to_commit() {
-                Ok(_) => Ok(false),
-                Err(e) if e.code() == git2::ErrorCode::UnbornBranch => Ok(true),
-                Err(e) => Err(e.into()),
-            },
-            Err(e) if e.code() == git2::ErrorCode::UnbornBranch => Ok(true),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    fn unborn_head_branch_name(&self) -> Result<Option<String>> {
-        let head_path = self.repo.path().join("HEAD");
-        let head_contents = fs::read_to_string(head_path)?;
-        Ok(head_contents
-            .trim()
-            .strip_prefix("ref: refs/heads/")
-            .map(|s| s.to_string()))
     }
 }

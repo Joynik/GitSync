@@ -215,6 +215,7 @@ enum WatchTarget {
 pub struct WatchManager {
     service_observer: Option<Box<SyncObserver>>,
     target: WatchTarget,
+    failed_return: Arc<std::sync::Mutex<Option<(git2::Oid, git2::Oid)>>>,
     repo_path: String,
     sync_config: SyncConfig,
     watch_config: WatchConfig,
@@ -380,6 +381,7 @@ impl WatchManager {
         Self {
             service_observer: None,
             target: WatchTarget::Branch(None),
+            failed_return: Default::default(),
             repo_path: expanded,
             sync_config,
             watch_config,
@@ -1263,7 +1265,7 @@ impl WatchManager {
     }
 
     fn log_sync_error(&self, e: &SyncError) {
-        if self.service_observer.is_some() {
+        if self.service_observer.is_some() || e.is_cancelled() {
             return;
         }
         match e {
@@ -1328,6 +1330,7 @@ impl WatchManager {
             let repo_path = self.repo_path.clone();
             let sync_config = self.sync_config.clone();
             let target = self.target.clone();
+            let cache = self.failed_return.clone();
 
             debug!("Spawning blocking sync task");
             match tokio::task::spawn_blocking(move || {
@@ -1338,9 +1341,8 @@ impl WatchManager {
                         uri,
                     )
                     .map_err(|error| {
-                        SyncError::ManualInterventionRequired {
-                            reason: error.to_string(),
-                        }
+                        let reason = error.to_string();
+                        SyncError::remote_check(error, reason)
                     })?;
                 }
                 // Create synchronizer
@@ -1351,7 +1353,10 @@ impl WatchManager {
                 if let WatchTarget::ManagedMain(uri) = target {
                     synchronizer.sync_managed_main(&uri)
                 } else {
-                    synchronizer.sync(false)
+                    synchronizer.failed_return = *cache.lock().unwrap_or_else(|e| e.into_inner());
+                    let result = synchronizer.sync(false);
+                    *cache.lock().unwrap_or_else(|e| e.into_inner()) = synchronizer.failed_return;
+                    result
                 }
             })
             .await
@@ -1382,7 +1387,9 @@ impl WatchManager {
         if let Some(observer) = &self.service_observer {
             observer(ServiceSyncEvent::Finished(&result));
         } else if let Err(ref err) = result {
-            error!(error = %err, "perform_sync finished with error");
+            if !err.is_cancelled() {
+                error!(error = %err, "perform_sync finished with error");
+            }
         } else {
             debug!("perform_sync finished successfully");
         }

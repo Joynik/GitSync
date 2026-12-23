@@ -1,3 +1,4 @@
+use crate::command::CommandTimeout;
 use crate::error::{Result, SyncError};
 use std::path::Path;
 use std::process::{Command, Output};
@@ -19,6 +20,34 @@ pub trait GitTransport: Send + Sync {
 pub struct CommandGitTransport;
 
 impl CommandGitTransport {
+    fn command_error(operation: &str, e: std::io::Error) -> SyncError {
+        if e.kind() == std::io::ErrorKind::Interrupted {
+            return e.into();
+        }
+        SyncError::Other(format!("Failed to run git {operation}: {e}"))
+    }
+
+    fn push(&self, path: &Path, remote: &str, refspec: &str, upstream: bool) -> Result<()> {
+        let mut command = Command::new("git");
+        command.current_dir(path).arg("push");
+        if upstream {
+            command.arg("-u");
+        }
+        let output = command
+            .args(["--", remote, refspec])
+            .bounded_output()
+            .map_err(|e| Self::command_error("push", e))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(self.classify_git_error(
+            &format!("git push {remote} {refspec}"),
+            &String::from_utf8_lossy(&output.stderr),
+            Some(remote),
+            upstream.then_some(refspec),
+        ))
+    }
+
     fn run_commit_command(
         &self,
         repo_path: &Path,
@@ -41,7 +70,7 @@ impl CommandGitTransport {
                 .env("GIT_COMMITTER_EMAIL", email);
         }
 
-        command.output()
+        command.bounded_output()
     }
 
     fn is_missing_identity_error(output: &str) -> bool {
@@ -168,8 +197,8 @@ impl GitTransport for CommandGitTransport {
                 "+refs/heads/{branch}:refs/remotes/{remote}/{branch}"
             ))
             .current_dir(repo_path)
-            .output()
-            .map_err(|e| SyncError::Other(format!("Failed to run git fetch: {}", e)))?;
+            .bounded_output()
+            .map_err(|e| Self::command_error("fetch", e))?;
 
         if output.status.success() {
             return Ok(());
@@ -185,56 +214,17 @@ impl GitTransport for CommandGitTransport {
     }
 
     fn push_refspec(&self, repo_path: &Path, remote: &str, refspec: &str) -> Result<()> {
-        let output = Command::new("git")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .arg("push")
-            .arg(remote)
-            .arg(refspec)
-            .current_dir(repo_path)
-            .output()
-            .map_err(|e| SyncError::Other(format!("Failed to run git push: {}", e)))?;
-
-        if output.status.success() {
-            return Ok(());
-        }
-
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(self.classify_git_error(
-            &format!("git push {} {}", remote, refspec),
-            &stderr,
-            Some(remote),
-            None,
-        ))
+        self.push(repo_path, remote, refspec, false)
     }
 
     fn push_branch_upstream(&self, repo_path: &Path, remote: &str, branch: &str) -> Result<()> {
-        let output = Command::new("git")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .arg("push")
-            .arg("-u")
-            .arg(remote)
-            .arg(branch)
-            .current_dir(repo_path)
-            .output()
-            .map_err(|e| SyncError::Other(format!("Failed to run git push: {}", e)))?;
-
-        if output.status.success() {
-            return Ok(());
-        }
-
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(self.classify_git_error(
-            &format!("git push -u {} {}", remote, branch),
-            &stderr,
-            Some(remote),
-            Some(branch),
-        ))
+        self.push(repo_path, remote, branch, true)
     }
 
     fn commit(&self, repo_path: &Path, message: &str, skip_hooks: bool) -> Result<CommitOutcome> {
         let output = self
             .run_commit_command(repo_path, message, skip_hooks, None)
-            .map_err(|e| SyncError::Other(format!("Failed to run git commit: {}", e)))?;
+            .map_err(|e| Self::command_error("commit", e))?;
 
         match Self::parse_commit_output(&output) {
             Ok(outcome) => Ok(outcome),
@@ -243,9 +233,7 @@ impl GitTransport for CommandGitTransport {
                     let (name, email) = Self::fallback_commit_identity();
                     let retry = self
                         .run_commit_command(repo_path, message, skip_hooks, Some((&name, &email)))
-                        .map_err(|e| {
-                            SyncError::Other(format!("Failed to rerun git commit: {}", e))
-                        })?;
+                        .map_err(|e| Self::command_error("commit", e))?;
 
                     return match Self::parse_commit_output(&retry) {
                         Ok(outcome) => Ok(outcome),

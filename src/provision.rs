@@ -1,3 +1,4 @@
+use crate::command::CommandTimeout;
 use anyhow::{bail, Context, Result};
 use std::fs;
 use std::path::Path;
@@ -14,7 +15,9 @@ pub fn prepare(path: &Path, uri: &str, create: bool) -> Result<()> {
         if branch.trim() != "main" {
             bail!("Switch the local checkout to main before synchronizing");
         }
-        let origin = git(path).args(["remote", "get-url", "origin"]).output()?;
+        let origin = git(path)
+            .args(["remote", "get-url", "origin"])
+            .bounded_output()?;
         if origin.status.success() {
             verify_origin(path, uri)?;
         }
@@ -22,11 +25,11 @@ pub fn prepare(path: &Path, uri: &str, create: bool) -> Result<()> {
 
     let mut refs = git(Path::new("."))
         .args(["ls-remote", "--heads", "--", uri])
-        .output()?;
+        .bounded_output()?;
     if !refs.status.success() && create && create_private_repository_if_missing(uri)? {
         refs = git(Path::new("."))
             .args(["ls-remote", "--heads", "--", uri])
-            .output()?;
+            .bounded_output()?;
     }
     if !refs.status.success() {
         bail!("{}", remote_failure(&String::from_utf8_lossy(&refs.stderr)));
@@ -59,7 +62,9 @@ pub fn prepare(path: &Path, uri: &str, create: bool) -> Result<()> {
         checked(git(path).args(["init", "--initial-branch=main", "."]))?;
     }
 
-    let origin = git(path).args(["remote", "get-url", "origin"]).output()?;
+    let origin = git(path)
+        .args(["remote", "get-url", "origin"])
+        .bounded_output()?;
     if !origin.status.success() {
         if remote_main {
             bail!("Local Git history is not connected to origin. Compare both histories before setting origin");
@@ -69,14 +74,16 @@ pub fn prepare(path: &Path, uri: &str, create: bool) -> Result<()> {
 
     let upstream = git(path)
         .args(["rev-parse", "--abbrev-ref", "main@{upstream}"])
-        .output()?;
+        .bounded_output()?;
     if upstream.status.success()
         && String::from_utf8_lossy(&upstream.stdout).trim() != "origin/main"
     {
         bail!("main tracks a different upstream. Check git branch -vv");
     }
     if remote_main {
-        let local_head = git(path).args(["rev-parse", "--verify", "HEAD"]).output()?;
+        let local_head = git(path)
+            .args(["rev-parse", "--verify", "HEAD"])
+            .bounded_output()?;
         if !local_head.status.success() {
             bail!(
                 "Local main has no commits but origin/main has history. Clone into an empty folder"
@@ -150,7 +157,7 @@ fn create_private_repository_if_missing(uri: &str) -> Result<bool> {
         github_slug(uri).context("create = true requires a github.com repository address")?;
     let lookup = Command::new("gh")
         .args(["api", "--hostname", "github.com", &format!("repos/{slug}")])
-        .output()
+        .bounded_output()
         .context("Install GitHub CLI and run gh auth login as the service user")?;
     if lookup.status.success() {
         return Ok(false);
@@ -170,7 +177,7 @@ fn git(path: &Path) -> Command {
 }
 
 fn checked(command: &mut Command) -> Result<String> {
-    output_text(command.output()?)
+    output_text(command.bounded_output()?)
 }
 
 fn remote_failure(stderr: &str) -> &'static str {

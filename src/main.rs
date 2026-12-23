@@ -5,6 +5,7 @@ mod service_status;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use gitsync::command::CommandTimeout;
 use gitsync::{
     watch::watch_with_remote, Config, ConfigLoader, DefaultConfig, RepositoryConfig,
     RepositorySynchronizer, SyncConfig, SyncError, WatchConfig,
@@ -131,7 +132,7 @@ enum Commands {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> process::ExitCode {
     let cli = Cli::parse();
 
     let status_command = matches!(cli.command, Some(Commands::Status { .. }));
@@ -151,7 +152,11 @@ async fn main() {
 
     tracing_subscriber::fmt().with_env_filter(env_filter).init();
 
-    if let Err(e) = run(cli).await {
+    let result = run(cli).await;
+    if gitsync::command::cancelled() {
+        return process::ExitCode::from(130);
+    }
+    if let Err(e) = result {
         if status_command {
             eprintln!("GitSync status: {e:#}");
         } else {
@@ -165,8 +170,9 @@ async fn main() {
             1
         };
 
-        process::exit(exit_code);
+        return process::ExitCode::from(exit_code as u8);
     }
+    process::ExitCode::SUCCESS
 }
 
 async fn run(cli: Cli) -> Result<()> {
@@ -209,13 +215,34 @@ async fn run(cli: Cli) -> Result<()> {
             .with_context(|| format!("Could not initialize config at {}", config_path.display()))?;
     }
 
-    if let Some(repo_path) = repo_path {
-        run_for_single_repo(&cli, &loader, repo_path).await
-    } else if matches!(cli.command, None | Some(Commands::Watch { .. })) {
-        service::run(&cli, loader.config_path()?).await
-    } else {
-        run_for_configured_repositories(&cli, &loader).await
+    if repo_path.is_none() && matches!(cli.command, None | Some(Commands::Watch { .. })) {
+        return service::run(&cli, loader.config_path()?).await;
     }
+
+    let operation = async {
+        if let Some(path) = repo_path {
+            run_for_single_repo(&cli, &loader, path).await
+        } else {
+            run_for_configured_repositories(&cli, &loader).await
+        }
+    };
+    #[cfg(unix)]
+    {
+        // Register before starting Git. The CLI can be blocked in a synchronous
+        // command, so a runtime worker must signal cancellation independently.
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut signal = signal(SignalKind::interrupt())?;
+        let interrupt = tokio::spawn(async move {
+            signal.recv().await;
+            gitsync::command::cancel_commands();
+        });
+        tokio::select! {
+            result=operation=>result,
+            result=interrupt=>{result?;Ok(())}
+        }
+    }
+    #[cfg(not(unix))]
+    operation.await
 }
 
 fn resolve_repo_path(cli: &Cli) -> Option<PathBuf> {
@@ -301,6 +328,55 @@ fn resolve_repo_watch_config(
     watch_config
 }
 
+#[cfg(feature = "tray")]
+fn tray_options(cli: &Cli) -> (bool, Option<String>) {
+    let (enabled, icon) = match &cli.command {
+        Some(Commands::Watch {
+            tray, tray_icon, ..
+        }) => (*tray, tray_icon.clone()),
+        _ => (false, None),
+    };
+    (
+        enabled || std::env::var_os("GIT_SYNC_TRAY").is_some(),
+        icon.or_else(|| std::env::var("GIT_SYNC_TRAY_ICON").ok()),
+    )
+}
+
+fn watch_settings(cli: &Cli, defaults: &DefaultConfig, repo: &RepositoryConfig) -> WatchConfig {
+    let (interval, debounce, min_interval, no_initial_sync, watch_paths) = match &cli.command {
+        Some(Commands::Watch {
+            interval,
+            debounce,
+            min_interval,
+            no_initial_sync,
+            watch_paths,
+            ..
+        }) => (
+            *interval,
+            *debounce,
+            *min_interval,
+            *no_initial_sync,
+            watch_paths.as_slice(),
+        ),
+        _ => (None, None, None, false, &[][..]),
+    };
+    let mut config = resolve_repo_watch_config(
+        WatchConfig {
+            dry_run: cli.dry_run,
+            ..WatchConfig::default()
+        },
+        defaults,
+        repo,
+        debounce,
+        min_interval,
+        no_initial_sync,
+        watch_paths,
+    );
+    config.periodic_sync_interval_ms =
+        resolve_watch_interval_ms(interval, repo.interval, defaults.sync_interval);
+    config
+}
+
 async fn run_for_single_repo(cli: &Cli, loader: &ConfigLoader, repo_path: PathBuf) -> Result<()> {
     // Ensure the repository exists (clone if needed)
     let repo_config = loader.load_for_repo(&repo_path)?;
@@ -314,8 +390,8 @@ async fn run_for_single_repo(cli: &Cli, loader: &ConfigLoader, repo_path: PathBu
 
     // Load configuration with proper precedence:
     // CLI args > env vars > config file > defaults
-    let sync_config = loader.to_sync_config(
-        &repo_path,
+    let sync_config = loader.sync_settings(
+        &repo_config,
         cli.new_files,      // CLI override for new_files
         cli.remote.clone(), // CLI override for remote
     )?;
@@ -325,116 +401,22 @@ async fn run_for_single_repo(cli: &Cli, loader: &ConfigLoader, repo_path: PathBu
     }
 
     match &cli.command {
-        Some(Commands::Check) => run_check(&repo_path, sync_config).await,
-        None => {
-            // Default to watch if no command specified
-            let config = loader.load()?;
-
+        Some(Commands::Check) => run_sync(&repo_path, sync_config, true),
+        Some(Commands::Sync { check_only }) => run_sync(&repo_path, sync_config, *check_only),
+        None | Some(Commands::Watch { .. }) => {
+            let config = loader.shared_config()?;
+            let watch_config = watch_settings(cli, &config.defaults, &repo_config);
             #[cfg(feature = "tray")]
-            let enable_tray = env::var("GIT_SYNC_TRAY").is_ok();
-            #[cfg(not(feature = "tray"))]
-            let enable_tray = false;
-
-            let tray_icon = env::var("GIT_SYNC_TRAY_ICON").ok();
-
-            let watch_config = resolve_repo_watch_config(
+            let watch_config = {
+                let (enable_tray, tray_icon) = tray_options(cli);
                 WatchConfig {
-                    dry_run: cli.dry_run,
                     enable_tray,
                     tray_icon,
-                    ..WatchConfig::default()
-                },
-                &config.defaults,
-                &repo_config,
-                None,
-                None,
-                false,
-                &[],
-            );
-
-            let interval_ms = resolve_watch_interval_ms(
-                None,
-                repo_config.interval,
-                config.defaults.sync_interval,
-            );
-
-            if cli.dry_run {
-                info!("Starting watch mode in DRY RUN mode (default)");
-            } else {
-                info!("Starting watch mode (default)");
-            }
-
-            watch_with_remote(
-                &repo_path,
-                sync_config,
-                watch_config,
-                interval_ms,
-                repo_config.uri,
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!(e))
-        }
-        Some(Commands::Sync { check_only }) => {
-            if *check_only {
-                run_check(&repo_path, sync_config).await
-            } else {
-                run_sync(&repo_path, sync_config).await
-            }
-        }
-        Some(Commands::Watch {
-            debounce,
-            min_interval,
-            interval,
-            no_initial_sync,
-            watch_paths,
-            #[cfg(feature = "tray")]
-            tray,
-            #[cfg(feature = "tray")]
-            tray_icon,
-        }) => {
-            let config = loader.load()?;
-
-            #[cfg(feature = "tray")]
-            let enable_tray = *tray || env::var("GIT_SYNC_TRAY").is_ok();
-            #[cfg(not(feature = "tray"))]
-            let enable_tray = false;
-
-            #[cfg(feature = "tray")]
-            let tray_icon = tray_icon
-                .clone()
-                .or_else(|| env::var("GIT_SYNC_TRAY_ICON").ok());
-            #[cfg(not(feature = "tray"))]
-            let tray_icon: Option<String> = None;
-
-            let watch_config = resolve_repo_watch_config(
-                WatchConfig {
-                    dry_run: cli.dry_run,
-                    enable_tray,
-                    tray_icon,
-                    ..WatchConfig::default()
-                },
-                &config.defaults,
-                &repo_config,
-                *debounce,
-                *min_interval,
-                *no_initial_sync,
-                watch_paths,
-            );
-
-            let interval_ms = resolve_watch_interval_ms(
-                *interval,
-                repo_config.interval,
-                config.defaults.sync_interval,
-            );
-
-            if cli.dry_run {
-                info!(
-                    "Starting watch mode in DRY RUN mode - changes will be detected but not synced"
-                );
-            } else {
-                info!("Starting watch mode");
-            }
-
+                    ..watch_config
+                }
+            };
+            let interval_ms = watch_config.periodic_sync_interval_ms;
+            info!(dry_run = cli.dry_run, "Starting watch mode");
             watch_with_remote(
                 &repo_path,
                 sync_config,
@@ -450,7 +432,7 @@ async fn run_for_single_repo(cli: &Cli, loader: &ConfigLoader, repo_path: PathBu
 }
 
 async fn run_for_configured_repositories(cli: &Cli, loader: &ConfigLoader) -> Result<()> {
-    let config = loader.load()?;
+    let config = loader.shared_config()?;
     let repo_paths = configured_repositories_for_command(&config, &cli.command);
 
     if repo_paths.is_empty() {
@@ -475,23 +457,13 @@ fn print_version() -> Result<()> {
     Ok(())
 }
 
-async fn run_check(repo_path: &std::path::Path, config: SyncConfig) -> Result<()> {
-    // Create synchronizer with auto-detected branch
-    let mut synchronizer = RepositorySynchronizer::new_with_detected_branch(repo_path, config)?;
-
-    synchronizer.sync(true)?;
-
-    println!("Check passed - repository is ready to sync");
-    Ok(())
-}
-
-async fn run_sync(repo_path: &std::path::Path, config: SyncConfig) -> Result<()> {
-    // Create synchronizer with auto-detected branch
-    let mut synchronizer = RepositorySynchronizer::new_with_detected_branch(repo_path, config)?;
-
-    synchronizer.sync(false)?;
-
-    println!("Sync completed successfully");
+fn run_sync(repo_path: &Path, config: SyncConfig, check_only: bool) -> Result<()> {
+    RepositorySynchronizer::new_with_detected_branch(repo_path, config)?.sync(check_only)?;
+    if check_only {
+        println!("Check passed - repository is ready to sync");
+    } else {
+        println!("Sync completed successfully");
+    }
     Ok(())
 }
 
@@ -574,7 +546,7 @@ fn ensure_repository_exists(repo_path: &Path, configured_uri: Option<&str>) -> R
         .args(["clone", "--"])
         .arg(&repo_url)
         .arg(repo_path)
-        .output()?;
+        .bounded_output()?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -590,7 +562,7 @@ fn ensure_repository_exists(repo_path: &Path, configured_uri: Option<&str>) -> R
         .arg("symbolic-ref")
         .arg("-q")
         .arg("HEAD")
-        .output()?;
+        .bounded_output()?;
 
     if output.status.success() {
         let branch = String::from_utf8_lossy(&output.stdout);
@@ -604,7 +576,7 @@ fn ensure_repository_exists(repo_path: &Path, configured_uri: Option<&str>) -> R
             .arg("--add")
             .arg(format!("branch.{}.pushRemote", branch))
             .arg("origin")
-            .output()?;
+            .bounded_output()?;
 
         info!("Configured push remote for branch {}", branch);
     }

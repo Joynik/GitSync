@@ -55,6 +55,17 @@ pub enum SyncError {
 }
 
 impl SyncError {
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::IoError(error) if error.kind()==std::io::ErrorKind::Interrupted && crate::command::cancelled())
+    }
+
+    pub(crate) fn remote_check(error: anyhow::Error, reason: String) -> Self {
+        match error.downcast::<std::io::Error>() {
+            Ok(e) if e.kind() == std::io::ErrorKind::Interrupted => Self::IoError(e),
+            _ => Self::ManualInterventionRequired { reason },
+        }
+    }
+
     /// Get the exit code for this error type, matching the original git-sync
     pub fn exit_code(&self) -> i32 {
         match self {
