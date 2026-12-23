@@ -1,9 +1,11 @@
 use crate::error::{Result, SyncError};
 use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tracing::{debug, info};
 
 /// Return the default configuration file under the user's home directory.
@@ -158,10 +160,46 @@ fn default_initial_sync() -> bool {
     true
 }
 
+struct Snapshot {
+    config: Arc<Config>,
+    paths: HashMap<PathBuf, usize>,
+}
+
+impl Snapshot {
+    fn new(config: Config) -> Self {
+        let mut paths = HashMap::new();
+        for (i, repo) in config.repositories.iter().enumerate() {
+            paths.entry(repo.path.clone()).or_insert(i);
+            if let Ok(real) = repo.path.canonicalize() {
+                paths.entry(real).or_insert(i);
+            }
+        }
+        Self {
+            config: Arc::new(config),
+            paths,
+        }
+    }
+
+    fn repository(&self, path: &Path) -> RepositoryConfig {
+        let direct = self.paths.get(path);
+        let canonical = path.canonicalize().ok().and_then(|p| self.paths.get(&p));
+        // Preserve the first configured match even when a later entry is an exact match.
+        direct
+            .into_iter()
+            .chain(canonical)
+            .min()
+            .map(|i| self.config.repositories[*i].clone())
+            .unwrap_or_else(|| RepositoryConfig {
+                path: path.to_path_buf(),
+                ..Default::default()
+            })
+    }
+}
+
 /// Configuration loader that merges multiple sources with correct precedence
 pub struct ConfigLoader {
     config_path: Option<PathBuf>,
-    cached_config: std::cell::RefCell<Option<Config>>,
+    cached_config: std::cell::OnceCell<Snapshot>,
 }
 
 impl ConfigLoader {
@@ -169,7 +207,7 @@ impl ConfigLoader {
     pub fn new() -> Self {
         Self {
             config_path: None,
-            cached_config: std::cell::RefCell::new(None),
+            cached_config: std::cell::OnceCell::new(),
         }
     }
 
@@ -178,7 +216,7 @@ impl ConfigLoader {
         Self::expand_repository_paths(&mut config);
         let loader = Self::new();
         loader.apply_env_vars(&mut config);
-        *loader.cached_config.borrow_mut() = Some(config);
+        loader.cached_config.get_or_init(|| Snapshot::new(config));
         loader
     }
 
@@ -206,11 +244,17 @@ impl Default for ConfigLoader {
 impl ConfigLoader {
     /// Load configuration from all sources and merge with correct precedence
     pub fn load(&self) -> Result<Config> {
-        // Check cache first
-        if let Some(cached) = self.cached_config.borrow().as_ref() {
-            return Ok(cached.clone());
-        }
+        Ok((*self.shared_config()?).clone())
+    }
 
+    pub fn shared_config(&self) -> Result<Arc<Config>> {
+        Ok(Arc::clone(&self.snapshot()?.config))
+    }
+
+    fn snapshot(&self) -> Result<&Snapshot> {
+        if let Some(snapshot) = self.cached_config.get() {
+            return Ok(snapshot);
+        }
         // Start with defaults
         let mut config = Config::default();
 
@@ -225,37 +269,11 @@ impl ConfigLoader {
 
         // Note: Command-line args are applied in main.rs (highest priority)
 
-        // Cache the result
-        *self.cached_config.borrow_mut() = Some(config.clone());
-
-        Ok(config)
+        Ok(self.cached_config.get_or_init(|| Snapshot::new(config)))
     }
 
-    /// Load repository-specific config for a given path
     pub fn load_for_repo(&self, repo_path: &Path) -> Result<RepositoryConfig> {
-        let config = self.load()?;
-
-        let canonical = repo_path.canonicalize().ok();
-        let repo_config = config
-            .repositories
-            .into_iter()
-            .find(|r| {
-                r.path == repo_path
-                    || canonical.as_ref().is_some_and(|path| {
-                        r.path
-                            .canonicalize()
-                            .is_ok_and(|configured| configured == *path)
-                    })
-            })
-            .unwrap_or_else(|| {
-                // Create default config for this repo
-                RepositoryConfig {
-                    path: repo_path.to_path_buf(),
-                    ..RepositoryConfig::default()
-                }
-            });
-
-        Ok(repo_config)
+        Ok(self.snapshot()?.repository(repo_path))
     }
 
     /// Convert to SyncConfig for the synchronizer
@@ -265,8 +283,17 @@ impl ConfigLoader {
         cli_new_files: Option<bool>,
         cli_remote: Option<String>,
     ) -> Result<crate::sync::SyncConfig> {
-        let config = self.load()?;
         let repo_config = self.load_for_repo(repo_path)?;
+        self.sync_settings(&repo_config, cli_new_files, cli_remote)
+    }
+
+    pub fn sync_settings(
+        &self,
+        repo_config: &RepositoryConfig,
+        cli_new_files: Option<bool>,
+        cli_remote: Option<String>,
+    ) -> Result<crate::sync::SyncConfig> {
+        let config = &self.snapshot()?.config;
 
         // Merge with precedence: CLI > env > repo config > defaults
         Ok(crate::sync::SyncConfig {
@@ -281,12 +308,20 @@ impl ConfigLoader {
 
             commit_message: repo_config
                 .commit_message
-                .or(Some(config.defaults.commit_message)),
+                .as_ref()
+                .unwrap_or(&config.defaults.commit_message)
+                .clone()
+                .into(),
 
             remote_name: cli_remote
                 .or(env::var("GIT_SYNC_REMOTE").ok())
-                .or(repo_config.remote)
-                .unwrap_or(config.defaults.remote),
+                .unwrap_or_else(|| {
+                    repo_config
+                        .remote
+                        .as_ref()
+                        .unwrap_or(&config.defaults.remote)
+                        .clone()
+                }),
 
             branch_name: repo_config.branch.clone().unwrap_or_default(), // Will be auto-detected
 
@@ -294,7 +329,7 @@ impl ConfigLoader {
                 .conflict_branch
                 .unwrap_or(config.defaults.conflict_branch),
 
-            target_branch: repo_config.branch, // The branch we want to track
+            target_branch: repo_config.branch.clone(), // The branch we want to track
         })
     }
 
