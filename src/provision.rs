@@ -4,6 +4,22 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
+pub fn clone_checkout(path: &Path, uri: &str, branch: Option<&str>) -> Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut command = git(Path::new("."));
+    command.arg("clone");
+    if let Some(branch) = branch {
+        command.args(["--branch", branch]);
+    }
+    checked(command.args(["--", uri]).arg(path)).context("Failed to clone repository")?;
+    Ok(())
+}
+
 pub fn prepare(path: &Path, uri: &str, create: bool) -> Result<()> {
     if path.exists() && !path.is_dir() {
         bail!("The configured path is not a folder. Check path in TOML");
@@ -45,17 +61,7 @@ pub fn prepare(path: &Path, uri: &str, create: bool) -> Result<()> {
             if path.exists() && fs::read_dir(path)?.next().transpose()?.is_some() {
                 bail!("Local folder contains files and remote main already has commits. Use an empty folder or clone next to this folder and copy the files manually");
             }
-            if let Some(parent) = path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-            {
-                fs::create_dir_all(parent)?;
-            }
-            checked(
-                git(Path::new("."))
-                    .args(["clone", "--branch", "main", "--", uri])
-                    .arg(path),
-            )?;
+            clone_checkout(path, uri, Some("main"))?;
             return Ok(());
         }
         fs::create_dir_all(path)?;

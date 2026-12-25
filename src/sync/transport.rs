@@ -129,17 +129,7 @@ impl CommandGitTransport {
 
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let combined = format!("{stderr}\n{stdout}");
-        let lower = combined.to_lowercase();
-
-        if lower.contains("nothing to commit")
-            || lower.contains("nothing added to commit")
-            || lower.contains("no changes added to commit")
-        {
-            return Ok(CommitOutcome::NoChanges);
-        }
-
-        Err(combined)
+        Err(format!("{stderr}\\n{stdout}"))
     }
 
     fn classify_git_error(
@@ -158,6 +148,23 @@ impl CommandGitTransport {
                 remote: remote.unwrap_or("origin").to_string(),
                 branch: branch.unwrap_or("<unknown>").to_string(),
             };
+        }
+
+        if [
+            "could not resolve",
+            "connection refused",
+            "network is unreachable",
+            "could not connect",
+            "failed to connect",
+            "timed out",
+            "does not appear to be a git repository",
+        ]
+        .iter()
+        .any(|pattern| stderr_lower.contains(pattern))
+        {
+            return SyncError::NetworkError(
+                "Remote unavailable. Check the address and connectivity.".into(),
+            );
         }
 
         if stderr_lower.contains("authentication failed")
@@ -218,10 +225,24 @@ impl GitTransport for CommandGitTransport {
     }
 
     fn push_branch_upstream(&self, repo_path: &Path, remote: &str, branch: &str) -> Result<()> {
-        self.push(repo_path, remote, branch, true)
+        self.push(
+            repo_path,
+            remote,
+            &format!("refs/heads/{branch}:refs/heads/{branch}"),
+            true,
+        )
     }
 
     fn commit(&self, repo_path: &Path, message: &str, skip_hooks: bool) -> Result<CommitOutcome> {
+        let diff = Command::new("git")
+            .current_dir(repo_path)
+            .args(["diff", "--cached", "--quiet", "--no-ext-diff", "--"])
+            .bounded_output()?;
+        match diff.status.code() {
+            Some(0) => return Ok(CommitOutcome::NoChanges),
+            Some(1) => {}
+            _ => return Err(SyncError::Other("Cannot inspect staged changes".into())),
+        }
         let output = self
             .run_commit_command(repo_path, message, skip_hooks, None)
             .map_err(|e| Self::command_error("commit", e))?;

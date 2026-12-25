@@ -37,6 +37,14 @@ impl RepositorySynchronizer {
                 return Ok(target.clone());
             }
         }
+        let current = self.get_current_branch()?;
+        if let Ok(target) = self
+            .repo
+            .config()?
+            .get_string(&format!("branch.{current}.gitsyncTarget"))
+        {
+            return Ok(target);
+        }
         self.detect_default_branch()
     }
 
@@ -53,6 +61,20 @@ impl RepositorySynchronizer {
             .unwrap_or_else(|_| "unknown".to_string());
         let timestamp = ZonedDateTime::now().strftime("%Y-%m-%d-%H%M%S");
         format!("{}{}-{}", FALLBACK_BRANCH_PREFIX, hostname, timestamp)
+    }
+
+    fn get_target_for_conflict(&self) -> Result<String> {
+        if self.is_on_fallback_branch()?
+            || self
+                .config
+                .target_branch
+                .as_ref()
+                .is_some_and(|t| !t.is_empty())
+        {
+            self.get_target_branch()
+        } else {
+            self.get_current_branch()
+        }
     }
 
     /// Create and switch to a fallback branch
@@ -73,9 +95,16 @@ impl RepositorySynchronizer {
         let refname = format!("refs/heads/{branch_name}");
         let prepare = (|| -> Result<()> {
             let mut config = self.repo.config()?;
+            let target_key = format!("branch.{branch_name}.gitsyncTarget");
+            let target = self.get_target_for_conflict()?;
             config.set_str(&key, &self.config.remote_name)?;
+            if let Err(error) = config.set_str(&target_key, &target) {
+                config.remove(&key)?;
+                return Err(error.into());
+            }
             if let Err(error) = self.repo.set_head(&refname) {
                 config.remove(&key)?;
+                config.remove(&target_key)?;
                 return Err(error.into());
             }
             Ok(())
@@ -198,9 +227,25 @@ impl RepositorySynchronizer {
         let current_branch = self.get_current_branch()?;
         let (ahead, behind) = self.repo.graph_ahead_behind(current_oid, target_oid)?;
 
+        self.validate_committed(&self.repo, target_oid, current_oid)?;
+
         // Checkout target branch
         let target_ref = format!("refs/heads/{}", target_branch);
 
+        let trees = std::process::Command::new("git")
+            .current_dir(&self._repo_path)
+            .args(["worktree", "list", "--porcelain", "-z"])
+            .bounded_output()?;
+        if !trees.status.success()
+            || trees
+                .stdout
+                .split(|b| *b == 0)
+                .any(|field| field.strip_prefix(b"branch ") == Some(target_ref.as_bytes()))
+        {
+            return Err(SyncError::ManualInterventionRequired {
+                reason: format!("Cannot safely switch to {target_branch}. Check git worktree list"),
+            });
+        }
         let local_target = match self.repo.find_reference(&target_ref) {
             Ok(local) => {
                 let oid = local.peel_to_commit()?.id();
@@ -224,7 +269,7 @@ impl RepositorySynchronizer {
         let destination = if behind == 0 {
             current_oid
         } else if ahead > 0 {
-            let Some(oid) = self.replay_fallback(current_oid, target_oid)? else {
+            let Some(oid) = self.replay_commits(current_oid, target_oid)? else {
                 self.failed_return = Some(tips);
                 return Ok(false);
             };
@@ -267,18 +312,7 @@ impl RepositorySynchronizer {
             } else {
                 Ok(())
             };
-            let rollback = crate::command::cleanup_output(
-                std::process::Command::new("git")
-                    .current_dir(&self._repo_path)
-                    .args([
-                        "read-tree",
-                        "-m",
-                        "-u",
-                        &destination.to_string(),
-                        &current_oid.to_string(),
-                    ]),
-            )?;
-            if !rollback.status.success() || restore_ref.is_err() {
+            if self.restore_tree(destination, current_oid).is_err() || restore_ref.is_err() {
                 return Err(SyncError::ManualInterventionRequired {
                     reason: format!(
                         "Failed to restore {current_branch} after checkout error: {error}"
@@ -314,7 +348,20 @@ impl RepositorySynchronizer {
         Ok(())
     }
 
-    fn replay_fallback(&self, current: Oid, target: Oid) -> Result<Option<Oid>> {
+    pub(super) fn replay_commits(&self, current: Oid, target: Oid) -> Result<Option<Oid>> {
+        self.repo.merge_base(current, target)?;
+        let mut commits = self.repo.revwalk()?;
+        commits.push(current)?;
+        commits.hide(target)?;
+        for id in commits {
+            if self.repo.find_commit(id?)?.parent_count() > 1 {
+                return Err(SyncError::ManualInterventionRequired {
+                    reason: "Local merge commits may contain manual resolutions. \
+                             Merge the upstream branch manually before syncing."
+                        .into(),
+                });
+            }
+        }
         let signature = self.repo.signature()?;
         let branch = self.repo.find_annotated_commit(current)?;
         let upstream = self.repo.find_annotated_commit(target)?;
@@ -357,17 +404,17 @@ impl RepositorySynchronizer {
                 if pending
                     && matches!(self.remote_branch(branch), Err(e) if e.code()==git2::ErrorCode::NotFound) =>
             {
-                self.publish_fallback(branch)
+                self.publish_pending(branch)
             }
             Err(error) => Err(error),
         }
     }
 
-    fn pending_key(branch: &str) -> String {
+    pub(super) fn pending_key(branch: &str) -> String {
         format!("branch.{branch}.gitsyncPendingRemote")
     }
 
-    fn publish_fallback(&self, branch: &str) -> Result<()> {
+    pub(super) fn publish_pending(&self, branch: &str) -> Result<()> {
         let key = Self::pending_key(branch);
         let mut config = self.repo.config()?;
         self.push_branch(branch)?;
@@ -389,12 +436,10 @@ impl RepositorySynchronizer {
         let fallback_branch = self.create_fallback_branch()?;
 
         // Commit any uncommitted changes on the fallback branch
-        if self.has_local_changes()? {
-            self.auto_commit()?;
-        }
+        self.commit_changes()?;
 
         // Push the fallback branch
-        self.publish_fallback(&fallback_branch)?;
+        self.publish_pending(&fallback_branch)?;
 
         info!(
             "Switched to fallback branch {} due to conflicts. \

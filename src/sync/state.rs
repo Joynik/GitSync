@@ -1,6 +1,21 @@
 use super::*;
 
 impl RepositorySynchronizer {
+    pub fn check_remote(&self) -> Result<()> {
+        let remote = self
+            .repo
+            .find_remote(&self.config.remote_name)
+            .map_err(|_| SyncError::NoRemoteConfigured {
+                branch: self.config.remote_name.clone(),
+            })?;
+        if remote.url()?.is_empty() || remote.pushurl()?.is_some_and(str::is_empty) {
+            return Err(SyncError::NoRemoteConfigured {
+                branch: self.get_current_branch()?,
+            });
+        }
+        Ok(())
+    }
+
     /// Get the current repository state
     pub fn get_repository_state(&self) -> Result<RepositoryState> {
         let state = self.operation_state()?;
@@ -50,37 +65,8 @@ impl RepositorySynchronizer {
 
     /// Check if there are local changes that need to be committed
     pub fn has_local_changes(&self) -> Result<bool> {
-        let mut status_opts = StatusOptions::new();
-        status_opts.include_untracked(self.config.sync_new_files);
-
-        let statuses = self.repo.statuses(Some(&mut status_opts))?;
-
-        for entry in statuses.iter() {
-            let status = entry.status();
-            let tracked_or_staged_changes = Status::WT_MODIFIED
-                | Status::WT_DELETED
-                | Status::WT_RENAMED
-                | Status::WT_TYPECHANGE
-                | Status::INDEX_MODIFIED
-                | Status::INDEX_DELETED
-                | Status::INDEX_RENAMED
-                | Status::INDEX_TYPECHANGE
-                | Status::INDEX_NEW;
-
-            if self.config.sync_new_files {
-                // Check for any changes including new files
-                if status.intersects(tracked_or_staged_changes | Status::WT_NEW) {
-                    return Ok(true);
-                }
-            } else {
-                // Only check for modifications to tracked files
-                if status.intersects(tracked_or_staged_changes) {
-                    return Ok(true);
-                }
-            }
-        }
-
-        Ok(false)
+        let plan = self.plan()?;
+        Ok(plan.has_changes())
     }
 
     /// Check if there are unhandled file states that should prevent sync
@@ -168,6 +154,9 @@ impl RepositorySynchronizer {
         // Count commits ahead and behind
         let (ahead, behind) = self.repo.graph_ahead_behind(local_oid, upstream_oid)?;
 
+        if self.exchange.get().is_none() {
+            self.exchange.set(Some((ahead, behind)));
+        }
         match (ahead, behind) {
             (0, 0) => Ok(SyncState::Equal),
             (a, 0) if a > 0 => Ok(SyncState::Ahead(a)),

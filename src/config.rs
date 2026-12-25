@@ -29,9 +29,26 @@ pub struct Config {
     pub repositories: Vec<RepositoryConfig>,
 }
 
+impl Config {
+    pub fn validate(&self) -> Result<()> {
+        self.defaults.policy(&RepositoryConfig::default())?;
+        for repo in &self.repositories {
+            self.defaults.policy(repo)?;
+            if repo.path.as_os_str().is_empty() {
+                return Err(SyncError::Other("Empty repository path".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Default configuration values
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DefaultConfig {
+    #[serde(flatten)]
+    pub safety: Safety,
+    #[serde(default = "parallel_default")]
+    pub max_parallel_syncs: usize,
     #[serde(default = "default_sync_interval")]
     pub sync_interval: u64, // seconds
 
@@ -64,6 +81,8 @@ pub struct DefaultConfig {
 impl Default for DefaultConfig {
     fn default() -> Self {
         Self {
+            safety: Safety::default(),
+            max_parallel_syncs: parallel_default(),
             sync_interval: default_sync_interval(),
             sync_new_files: default_sync_new_files(),
             skip_hooks: false,
@@ -77,9 +96,70 @@ impl Default for DefaultConfig {
     }
 }
 
+fn parallel_default() -> usize {
+    4
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct Safety {
+    pub max_deleted_files: usize,
+    pub max_deleted_percent: u8,
+    pub max_file_size_mb: u64,
+    pub exclude_patterns: Vec<String>,
+    pub offline_commits: bool,
+    #[serde(skip)]
+    pub allow_deletions: bool,
+}
+
+impl Default for Safety {
+    fn default() -> Self {
+        Self {
+            max_deleted_files: 100,
+            max_deleted_percent: 30,
+            max_file_size_mb: 100,
+            exclude_patterns: Vec::new(),
+            offline_commits: false,
+            allow_deletions: false,
+        }
+    }
+}
+
+impl DefaultConfig {
+    pub fn policy(&self, repo: &RepositoryConfig) -> Result<Safety> {
+        let mut policy = self.safety.clone();
+        if let Some(x) = repo.max_deleted_files {
+            policy.max_deleted_files = x;
+        }
+        if let Some(x) = repo.max_deleted_percent {
+            policy.max_deleted_percent = x;
+        }
+        if let Some(x) = repo.max_file_size_mb {
+            policy.max_file_size_mb = x;
+        }
+        if let Some(x) = &repo.exclude_patterns {
+            policy.exclude_patterns.clone_from(x);
+        }
+        if let Some(x) = repo.offline_commits {
+            policy.offline_commits = x;
+        }
+        if policy.max_deleted_percent > 100 || !(1..=1024).contains(&self.max_parallel_syncs) {
+            return Err(SyncError::Other(
+                "Use max_deleted_percent 0..100 and max_parallel_syncs 1..1024".into(),
+            ));
+        }
+        Ok(policy)
+    }
+}
+
 /// Repository-specific configuration
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct RepositoryConfig {
+    pub max_deleted_files: Option<usize>,
+    pub max_deleted_percent: Option<u8>,
+    pub max_file_size_mb: Option<u64>,
+    pub exclude_patterns: Option<Vec<String>>,
+    pub offline_commits: Option<bool>,
     #[serde(default)]
     pub name: Option<String>,
 
@@ -298,9 +378,6 @@ impl ConfigLoader {
         // Merge with precedence: CLI > env > repo config > defaults
         Ok(crate::sync::SyncConfig {
             sync_new_files: cli_new_files
-                .or(env::var("GIT_SYNC_NEW_FILES")
-                    .ok()
-                    .and_then(|v| v.parse().ok()))
                 .or(repo_config.sync_new_files)
                 .unwrap_or(config.defaults.sync_new_files),
 
@@ -313,15 +390,13 @@ impl ConfigLoader {
                 .clone()
                 .into(),
 
-            remote_name: cli_remote
-                .or(env::var("GIT_SYNC_REMOTE").ok())
-                .unwrap_or_else(|| {
-                    repo_config
-                        .remote
-                        .as_ref()
-                        .unwrap_or(&config.defaults.remote)
-                        .clone()
-                }),
+            remote_name: cli_remote.unwrap_or_else(|| {
+                repo_config
+                    .remote
+                    .as_ref()
+                    .unwrap_or(&config.defaults.remote)
+                    .clone()
+            }),
 
             branch_name: repo_config.branch.clone().unwrap_or_default(), // Will be auto-detected
 
@@ -348,6 +423,7 @@ impl ConfigLoader {
             .map_err(|e| SyncError::Other(format!("Failed to parse config: {}", e)))?;
 
         Self::expand_repository_paths(&mut config);
+        config.validate()?;
         Ok(Some(config))
     }
 
@@ -373,6 +449,9 @@ impl ConfigLoader {
             if let Ok(enabled) = new_files.parse::<bool>() {
                 debug!("Setting sync_new_files from env: {}", enabled);
                 config.defaults.sync_new_files = enabled;
+                for repo in &mut config.repositories {
+                    repo.sync_new_files = None;
+                }
             }
         }
 
@@ -380,6 +459,9 @@ impl ConfigLoader {
         if let Ok(remote) = env::var("GIT_SYNC_REMOTE") {
             debug!("Setting remote from env: {}", remote);
             config.defaults.remote = remote;
+            for repo in &mut config.repositories {
+                repo.remote = None;
+            }
         }
 
         // GIT_SYNC_COMMIT_MESSAGE
@@ -411,6 +493,12 @@ pub fn create_example_config() -> String {
 [defaults]
 # Default sync interval in seconds (for watch mode)
 sync_interval = 60
+max_parallel_syncs = 4
+max_deleted_files = 100
+max_deleted_percent = 30
+max_file_size_mb = 100
+exclude_patterns = []
+offline_commits = false
 
 # Whether to sync untracked files by default
 sync_new_files = true

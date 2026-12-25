@@ -3,56 +3,48 @@ use super::*;
 impl RepositorySynchronizer {
     /// Auto-commit local changes
     pub fn auto_commit(&self) -> Result<()> {
-        info!("Auto-committing local changes");
+        self.commit_changes().map(|_| ())
+    }
 
-        // Stage changes
-        let mut index = self.repo.index()?;
-
-        if self.config.sync_new_files {
-            // Add all changes including new files
-            //
-            // libgit2 can surface untracked nested repositories (e.g. git worktrees) as a
-            // directory path with a trailing slash like `.worktrees/foo/`. Those directory
-            // marker paths are not valid index paths, so attempting to add them fails with:
-            //   invalid path: '.../'; class=Index (10)
-            //
-            // Use an `add_all` callback to skip these directory markers, and (when they look
-            // like nested repos) skip their contents too.
-            let repo_root = self._repo_path.clone();
-            let mut nested_repo_prefixes: Vec<String> = Vec::new();
-            let mut cb = |path: &Path, _matched_spec: &[u8]| -> i32 {
-                let path_s = path.to_string_lossy();
-
-                // Skip anything under a nested git repo we already detected.
-                if nested_repo_prefixes.iter().any(|p| path_s.starts_with(p)) {
-                    return 1;
-                }
-
-                // Avoid ever attempting to add `.git` internals (for nested repos).
-                if path_s.contains("/.git/") || path_s.ends_with("/.git") {
-                    return 1;
-                }
-
-                // Skip directory markers (they are not valid index paths). If it looks like a
-                // nested git repo, remember the prefix so we skip its contents too.
-                if path_s.ends_with('/') {
-                    let no_slash = path_s.trim_end_matches('/');
-                    if repo_root.join(no_slash).join(".git").exists() {
-                        nested_repo_prefixes.push(format!("{}/", no_slash));
-                    }
-                    return 1;
-                }
-
-                0
-            };
-
-            index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, Some(&mut cb))?;
-        } else {
-            // Only update tracked files
-            index.update_all(["*"].iter(), None)?;
+    pub(super) fn commit_changes(&self) -> Result<bool> {
+        use std::io::Write;
+        let plan = self.plan()?;
+        // A conflict can require a second pass on the fallback branch.
+        let previous = self.changes.get();
+        self.changes.set(ChangeSummary {
+            added: previous.added + plan.summary.added,
+            modified: previous.modified + plan.summary.modified,
+            deleted: previous.deleted + plan.summary.deleted,
+            excluded: previous.excluded.max(plan.summary.excluded),
+        });
+        plan.validate(&self.policy)?;
+        if !plan.has_changes() {
+            return Ok(false);
         }
-
-        index.write()?;
+        for (mode, names) in [("-u", &plan.removed), ("-A", &plan.paths)] {
+            if names.is_empty() {
+                continue;
+            }
+            let mut paths = tempfile::NamedTempFile::new()?;
+            for path in names {
+                paths.write_all(path.as_os_str().as_encoded_bytes())?;
+                paths.write_all(&[0])?;
+            }
+            let mut file = std::ffi::OsString::from("--pathspec-from-file=");
+            file.push(paths.path());
+            let added = std::process::Command::new("git")
+                .current_dir(&self._repo_path)
+                .args(["--literal-pathspecs", "add", mode, "--pathspec-file-nul"])
+                .arg(file)
+                .bounded_output()?;
+            if !added.status.success() {
+                return Err(SyncError::GitCommandFailed {
+                    command: "git add".into(),
+                    stderr: String::from_utf8_lossy(&added.stderr).into_owned(),
+                });
+            }
+            self.repo.index()?.read(true)?;
+        }
 
         // Prepare commit message
         let message = if let Some(ref msg) = self.config.commit_message {
@@ -77,10 +69,10 @@ impl RepositorySynchronizer {
         {
             CommitOutcome::Created => info!("Created auto-commit: {}", message),
             CommitOutcome::NoChanges => {
-                debug!("No changes to commit");
+                return Ok(false);
             }
         }
 
-        Ok(())
+        Ok(true)
     }
 }

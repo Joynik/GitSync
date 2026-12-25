@@ -1,4 +1,8 @@
 mod commit;
+pub mod history;
+mod inspect;
+mod plan;
+pub use plan::ChangeSummary;
 mod merge;
 mod recovery;
 mod state;
@@ -11,7 +15,7 @@ enum RebaseOutcome {
 
 use crate::command::CommandTimeout;
 use crate::error::{Result, SyncError};
-use git2::{BranchType, MergeOptions, Oid, Repository, Status, StatusOptions};
+use git2::{BranchType, MergeOptions, Oid, Repository, StatusOptions};
 use jiff::ZonedDateTime;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,7 +28,7 @@ pub use transport::{CommandGitTransport, CommitOutcome, GitTransport};
 pub const FALLBACK_BRANCH_PREFIX: &str = "git-sync/";
 
 /// Configuration for the synchronizer
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SyncConfig {
     /// Whether to sync new/untracked files
     pub sync_new_files: bool,
@@ -133,6 +137,9 @@ pub struct RepositorySynchronizer {
     repo: Repository,
     config: SyncConfig,
     _repo_path: PathBuf,
+    policy: crate::config::Safety,
+    changes: std::cell::Cell<ChangeSummary>,
+    exchange: std::cell::Cell<Option<(usize, usize)>>,
     pub(crate) failed_return: Option<(Oid, Oid)>,
     transport: Arc<dyn GitTransport>,
 }
@@ -158,6 +165,9 @@ impl RepositorySynchronizer {
             repo,
             config,
             _repo_path: repo_path,
+            policy: Default::default(),
+            changes: Default::default(),
+            exchange: Default::default(),
             failed_return: None,
             transport,
         })
@@ -238,7 +248,8 @@ impl RepositorySynchronizer {
         info!("Pushing to remote: {}", self.config.remote_name);
 
         let current_branch = self.get_current_branch()?;
-        let refspec = format!("{}:{}", current_branch, current_branch);
+        self.validate_publication(&current_branch)?;
+        let refspec = format!("refs/heads/{current_branch}:refs/heads/{current_branch}");
         self.transport
             .push_refspec(&self._repo_path, &self.config.remote_name, &refspec)?;
 
@@ -279,30 +290,54 @@ impl RepositorySynchronizer {
 
         // If we're only checking, we're done
         if check_only {
+            self.check_remote()?;
+            self.plan()?.validate(&self.policy)?;
             info!("Check passed, sync can proceed");
             return Ok(());
         }
 
-        // Bootstrap flow for freshly cloned empty repositories.
-        // In this state HEAD points to a branch name but has no commit yet.
-        if self.is_head_unborn()? {
-            info!("Repository HEAD is unborn; attempting initial publish");
-            if self.has_local_changes()? {
-                self.auto_commit()?;
-                let branch = self.get_current_branch()?;
-                self.push_branch(&branch)?;
-            } else {
-                info!("HEAD is unborn and there are no local changes to publish");
+        let branch = self.get_current_branch()?;
+        let unborn = self.is_head_unborn()?;
+        let key = Self::pending_key(&branch);
+        let pending = self
+            .repo
+            .config()?
+            .get_string(&key)
+            .is_ok_and(|remote| remote == self.config.remote_name);
+        if unborn || (pending && !self.is_on_fallback_branch()?) {
+            match self.fetch_branch(&branch) {
+                Ok(()) if unborn => {
+                    return Err(SyncError::ManualInterventionRequired {
+                        reason: "Remote branch has history. Clone it into an empty folder.".into(),
+                    })
+                }
+                Ok(()) => self.repo.config()?.remove(&key)?,
+                Err(SyncError::RemoteBranchNotFound { .. }) if matches!(self.remote_branch(&branch),Err(e) if e.code()==git2::ErrorCode::NotFound) =>
+                {
+                    if unborn {
+                        self.repo
+                            .config()?
+                            .set_str(&key, &self.config.remote_name)?;
+                        self.auto_commit()?;
+                        if self.is_head_unborn()? {
+                            self.repo.config()?.remove(&key)?;
+                            return Ok(());
+                        }
+                    }
+                    self.exchange.set(Some((1, 0)));
+                    self.publish_pending(&branch)?;
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
             }
-            return Ok(());
+        } else {
+            if let Err(error) = self.fetch() {
+                return self.offline(error);
+            }
         }
 
-        // Fetch from remote first (needed for both normal sync and return-to-target check)
-        self.fetch()?;
-
         // Save edits on their original branch before attempting any checkout.
-        if self.has_local_changes()? {
-            self.auto_commit()?;
+        if self.commit_changes()? {
             self.failed_return = None;
         }
 
@@ -352,8 +387,13 @@ impl RepositorySynchronizer {
         }
 
         // Verify we're in sync (skip for fallback branches that may not have upstream yet)
-        let final_state = self.get_sync_state()?;
-        if final_state != SyncState::Equal && final_state != SyncState::NoUpstream {
+        let mut final_state = self.get_sync_state()?;
+        if matches!(final_state, SyncState::Ahead(_) | SyncState::NoUpstream) {
+            // A narrow remote.fetch mapping can leave the tracking ref stale after push.
+            self.fetch_branch(&self.get_current_branch()?)?;
+            final_state = self.get_sync_state()?;
+        }
+        if final_state != SyncState::Equal {
             warn!(
                 "Sync completed but repository is not in sync: {:?}",
                 final_state

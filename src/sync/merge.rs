@@ -13,23 +13,9 @@ impl RepositorySynchronizer {
             .target()
             .ok_or_else(|| SyncError::Other("Could not get upstream OID".to_string()))?;
 
-        // Update the working tree and index *before* moving the branch ref. If the
-        // checkout fails partway (ENOSPC, permissions, ...) the ref must stay where it
-        // was; otherwise the next cycle sees the stale tree as local changes and
-        // auto-commits a revert of everything upstream added.
-        let object = self.repo.find_object(upstream_oid, None)?;
-        let mut checkout_builder = git2::build::CheckoutBuilder::new();
-        checkout_builder.safe().overwrite_ignored(false);
-        self.repo
-            .checkout_tree(&object, Some(&mut checkout_builder))?;
-
-        // Fast-forward by moving the reference
-        let mut reference = self.repo.head()?;
-        reference.set_target(upstream_oid, "fast-forward merge")?;
-
-        // Update HEAD to point to the new commit
-        self.repo.set_head(&format!("refs/heads/{}", branch_name))?;
-
+        let local_oid = self.repo.head()?.peel_to_commit()?.id();
+        self.validate_committed(&self.repo, upstream_oid, local_oid)?;
+        self.install_tip(&branch_name, local_oid, upstream_oid)?;
         info!("Fast-forward merge completed - working tree updated");
         Ok(())
     }
@@ -49,94 +35,69 @@ impl RepositorySynchronizer {
         let upstream_commit = upstream.get().peel_to_commit()?;
         let local_commit = local_branch.get().peel_to_commit()?;
 
-        // Find merge base
-        let merge_base = self
-            .repo
-            .merge_base(local_commit.id(), upstream_commit.id())?;
-        let _merge_base_commit = self.repo.find_commit(merge_base)?;
-
-        // Create signature
-        let sig = self.repo.signature()?;
-
-        // Get annotated commits from references
-        let local_annotated = self
-            .repo
-            .reference_to_annotated_commit(local_branch.get())?;
-        let upstream_annotated = self.repo.reference_to_annotated_commit(upstream.get())?;
-
-        // Start rebase
-        let mut rebase = self.repo.rebase(
-            Some(&local_annotated),
-            Some(&upstream_annotated),
-            None,
-            None,
-        )?;
-
-        if !self.apply_rebase(&mut rebase, &sig)? {
-            warn!("Conflicts detected during rebase");
-
-            // If conflict_branch is enabled, create a fallback branch
+        self.validate_committed(&self.repo, upstream_commit.id(), local_commit.id())?;
+        let Some(destination) = self.replay_commits(local_commit.id(), upstream_commit.id())?
+        else {
             if self.config.conflict_branch {
                 self.handle_conflict_with_fallback()?;
                 return Ok(RebaseOutcome::FallbackPublished);
             }
-
             return Err(SyncError::ManualInterventionRequired {
-                reason: "Rebase conflicts detected. Please resolve manually.".to_string(),
+                reason: "Rebase conflicts detected. Please resolve manually.".into(),
             });
-        }
-
-        // Finish the rebase
-        rebase.finish(Some(&sig))?;
-
-        info!("Rebase completed successfully - working tree updated");
+        };
+        self.install_tip(&branch_name, local_commit.id(), destination)?;
         Ok(RebaseOutcome::Rebased)
     }
 
-    /// Apply every operation of an in-progress rebase, skipping commits whose
-    /// changes are already upstream. Returns `Ok(false)` on conflicts. On
-    /// conflicts or errors the rebase is aborted, so it is never left in
-    /// progress with a detached HEAD.
-    fn apply_rebase(
-        &self,
-        rebase: &mut git2::Rebase<'_>,
-        sig: &git2::Signature<'_>,
-    ) -> Result<bool> {
-        let result = (|| -> Result<bool> {
-            while let Some(operation) = rebase.next() {
-                let operation = operation?;
-
-                if self.repo.index()?.has_conflicts() {
-                    return Ok(false);
-                }
-
-                match rebase.commit(None, sig, None) {
-                    Ok(_) => {}
-                    Err(e) if e.code() == git2::ErrorCode::Applied => {
-                        info!(
-                            "Skipping commit {} during rebase: already applied upstream",
-                            operation.id()
-                        );
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            Ok(true)
-        })();
-
-        if !matches!(result, Ok(true)) {
-            if let Err(e) = rebase.abort() {
-                warn!("Failed to abort rebase: {}", e);
-            }
+    // Validate the original tip under the branch lock before touching the worktree.
+    fn install_tip(&self, branch: &str, previous: Oid, destination: Oid) -> Result<()> {
+        let name = format!("refs/heads/{branch}");
+        let mut transaction = self.repo.transaction()?;
+        transaction.lock_ref(&name)?;
+        transaction.lock_ref("HEAD")?;
+        if self.get_current_branch()? != branch || self.repo.refname_to_id(&name)? != previous {
+            return Err(SyncError::Other("Branch changed during sync".into()));
         }
-        result
+        transaction.set_target(&name, destination, None, "git-sync: update branch")?;
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.safe().overwrite_ignored(false);
+        let target = self.repo.find_object(destination, None)?;
+        self.repo.checkout_tree(&target, Some(&mut checkout))?;
+        if let Err(error) = transaction.commit() {
+            self.restore_tree(destination, previous)?;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn restore_tree(&self, destination: Oid, previous: Oid) -> Result<()> {
+        let rollback = crate::command::cleanup_output(
+            std::process::Command::new("git")
+                .current_dir(&self._repo_path)
+                .args([
+                    "read-tree",
+                    "-m",
+                    "-u",
+                    &destination.to_string(),
+                    &previous.to_string(),
+                ]),
+        )?;
+        if !rollback.status.success() {
+            return Err(SyncError::ManualInterventionRequired {
+                reason: "Failed to restore the checkout. Check git status.".into(),
+            });
+        }
+        Ok(())
     }
 
     // Git's three-way merge can overwrite ignored files even with --no-overwrite-ignore.
     // Check incoming additions and any file blocking their parent directories.
     fn check_incoming_paths(&self) -> Result<()> {
-        let local = self.repo.head()?.peel_to_tree()?;
-        let remote = self.remote_branch("main")?.get().peel_to_tree()?;
+        let local = self.repo.head()?.peel_to_commit()?;
+        let remote = self.remote_branch("main")?.get().peel_to_commit()?;
+        self.validate_committed(&self.repo, remote.id(), local.id())?;
+        let (local, remote) = (local.tree()?, remote.tree()?);
         let diff = self
             .repo
             .diff_tree_to_tree(Some(&local), Some(&remote), None)?;
@@ -221,18 +182,17 @@ impl RepositorySynchronizer {
             {
                 false
             }
-            Err(error) => return Err(error),
+            Err(error) => return self.offline(error),
         };
         if upstream_exists && self.is_head_unborn()? {
             return Err(SyncError::ManualInterventionRequired {
                 reason: "Local main has no commits but origin/main has history. Clone into an empty folder".into(),
             });
         }
-        if self.has_local_changes()? {
-            self.auto_commit()?;
-        }
+        self.commit_changes()?;
         if !upstream_exists {
             if !self.is_head_unborn()? {
+                self.exchange.set(Some((1, 0)));
                 self.push_branch("main")?;
             }
             return Ok(());
@@ -269,7 +229,13 @@ impl RepositorySynchronizer {
                     ])
                     .bounded_output()?;
                 if output.status.success() {
-                    self.push()
+                    match self.get_sync_state()? {
+                        SyncState::Equal => Ok(()),
+                        SyncState::Ahead(_) => self.push(),
+                        _ => Err(SyncError::Other(
+                            "Unexpected branch state after merge".into(),
+                        )),
+                    }
                 } else {
                     match self.managed_merge_conflict()? {
                         Some(error) => Err(error),
