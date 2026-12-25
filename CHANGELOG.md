@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## 0.16.0 — 2026-12-25
+
+### Added
+
+- Preview a sync, run repository diagnostics and view recent sync attempts with `sync --preview`,
+  `doctor` and `history`.
+- Control syncing and inspect recent attempts, folders and local changes from the macOS menu.
+- Guard against mass deletions and oversized files. Configure exclusions, offline commits and a
+  limit on concurrent syncs.
+
+### Fixed
+
+- Preserve ignored files, merge commits, checked-out branches and the original conflict target
+  during recovery. Apply Git clean filters and report hook failures.
+- Retry failed startup syncs and interrupted first pushes. Keep pending work on configuration
+  reload, handle lost file events and stop active Git commands on termination.
+- Respect custom configuration paths and existing error logs. Keep service files outside checkouts.
+- Check remote settings without cloning. Handle branch names, tags and custom fetch mappings.
+- Avoid redundant pushes after fast-forward updates. Bound Git diagnostic output in memory.
+- Quit the watch service from the aggregate Linux tray.
+
 ## 0.15.2 — 2026-12-23
 
 ### Fixed
