@@ -309,7 +309,7 @@ impl ksni::Tray for GitSyncTray {
                     label: "Sync Now".into(),
                     icon_name: "view-refresh".into(),
                     enabled: !repo.paused,
-                    activate: Box::new(move |this: &mut Self| {
+                    activate: Box::new(move |this: &mut Self, _| {
                         let _ = this
                             .cmd_tx
                             .send(TrayCommand::SyncRepository(sync_path.clone()));
@@ -328,7 +328,7 @@ impl ksni::Tray for GitSyncTray {
                         "media-playback-pause"
                     }
                     .into(),
-                    activate: Box::new(move |this: &mut Self| {
+                    activate: Box::new(move |this: &mut Self, _| {
                         let command = if paused {
                             TrayCommand::ResumeRepository(pause_path.clone())
                         } else {
@@ -341,7 +341,7 @@ impl ksni::Tray for GitSyncTray {
                 .into(),
             );
             items.push(
-                SubMenu {
+                Submenu {
                     label: format!("{} — {}", repo.repo_name(), repo.status_text()),
                     icon_name: match repo.status {
                         TrayStatus::Error(_) => "dialog-error",
@@ -363,7 +363,7 @@ impl ksni::Tray for GitSyncTray {
             StandardItem {
                 label: "Sync All".into(),
                 icon_name: "view-refresh".into(),
-                activate: Box::new(|this: &mut Self| {
+                activate: Box::new(|this: &mut Self, _| {
                     let _ = this.cmd_tx.send(TrayCommand::SyncAll);
                 }),
                 ..Default::default()
@@ -374,7 +374,7 @@ impl ksni::Tray for GitSyncTray {
             StandardItem {
                 label: "Suspend All".into(),
                 icon_name: "media-playback-pause".into(),
-                activate: Box::new(|this: &mut Self| {
+                activate: Box::new(|this: &mut Self, _| {
                     let _ = this.cmd_tx.send(TrayCommand::SuspendAll);
                 }),
                 ..Default::default()
@@ -385,7 +385,7 @@ impl ksni::Tray for GitSyncTray {
             StandardItem {
                 label: "Resume All".into(),
                 icon_name: "media-playback-start".into(),
-                activate: Box::new(|this: &mut Self| {
+                activate: Box::new(|this: &mut Self, _| {
                     let _ = this.cmd_tx.send(TrayCommand::ResumeAll);
                 }),
                 ..Default::default()
@@ -397,7 +397,7 @@ impl ksni::Tray for GitSyncTray {
             StandardItem {
                 label: "Quit".into(),
                 icon_name: "application-exit".into(),
-                activate: Box::new(|this: &mut Self| {
+                activate: Box::new(|this: &mut Self, _| {
                     let _ = this.cmd_tx.send(TrayCommand::Quit);
                 }),
                 ..Default::default()
@@ -408,43 +408,18 @@ impl ksni::Tray for GitSyncTray {
         items
     }
 
-    fn watcher_online(&self) {
+    fn tray_available(&self) {
         info!("Tray: StatusNotifierWatcher is online");
     }
 
-    fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
-        warn!(reason = ?reason, "Tray: StatusNotifierWatcher is offline; tray may not be visible yet");
-        // Keep running if the watcher is simply absent. In that case ksni will
-        // wait for `NameOwnerChanged` and (re)register when the watcher appears.
-        if let ksni::OfflineReason::Error(ksni::Error::Watcher(fdo_err)) = &reason {
-            let fdo_dbg = format!("{fdo_err:?}");
-            if fdo_dbg.contains("ServiceUnknown") {
-                return true;
-            }
-
-            // If we encountered `UnknownObject` while (re)registering with the watcher,
-            // restart the tray service. This recovers from watcher-restart races where the
-            // bus name exists but `/StatusNotifierWatcher` is not exported yet and no
-            // further `NameOwnerChanged` will be emitted to trigger another retry.
-            if fdo_dbg.contains("UnknownObject") {
-                let _ = self.cmd_tx.send(TrayCommand::Respawn {
-                    reason: format!("{reason:?}"),
-                });
-                return false;
-            }
-
-            return true;
-        }
-
-        // For D-Bus errors, restart the tray service so the outer loop can attempt
-        // a fresh connection.
-        if matches!(reason, ksni::OfflineReason::Error(ksni::Error::Dbus(_))) {
+    fn tray_unavailable(&self, reason: ksni::Error) -> bool {
+        warn!(?reason, "Tray unavailable");
+        if matches!(reason, ksni::Error::Dbus(_)) {
             let _ = self.cmd_tx.send(TrayCommand::Respawn {
-                reason: format!("{reason:?}"),
+                reason: reason.to_string(),
             });
             return false;
         }
-
         true
     }
 }
