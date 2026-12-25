@@ -22,6 +22,14 @@ final class Menu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDeleg
     private let center = UNUserNotificationCenter.current()
     private let snapshot: URL
     private let log: URL
+    private let commands: URL
+    private let config: URL
+    private let formatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .short
+        formatter.timeStyle = .medium
+        return formatter
+    }()
     private let brew: URL?
     private let menuVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
     private var serviceCommandRunning = false
@@ -40,7 +48,9 @@ final class Menu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDeleg
     private var timer: Timer?
     private var notificationsAllowed = false
 
-    init(snapshot: URL, log: URL, brew: URL?) {
+    init(snapshot: URL, log: URL, brew: URL?, commands: URL, config: URL) {
+        self.commands = commands
+        self.config = config
         self.snapshot = snapshot
         self.log = log
         self.brew = brew
@@ -113,6 +123,8 @@ final class Menu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDeleg
             iconState = .pause
         } else if repositories.values.contains(where: { $0.message != nil }) {
             iconState = .error
+        } else if !repositories.isEmpty && repositories.values.allSatisfy({ $0.paused == true }) {
+            iconState = .pause
         } else if repositories.values.contains(where: { $0.syncing == true }) {
             iconState = .sync
         } else {
@@ -137,8 +149,11 @@ final class Menu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDeleg
         menu.addItem(withTitle: summary, action: nil, keyEquivalent: "").isEnabled = false
         var current: [String: String] = [:]
         for (key, repo) in repositories.sorted(by: { $0.value.name < $1.value.name }) {
-            let message = repo.message ?? (repo.syncing == true ? "Synchronizing" : "No issues")
-            menu.addItem(withTitle: "\(repo.name) · \(message)", action: nil, keyEquivalent: "").isEnabled = false
+            if key == config.path {
+                menu.addItem(withTitle: repo.message ?? "Configuration", action: #selector(openConfiguration), keyEquivalent: "").target = self
+            } else {
+                addRepository(repo, path: key, to: menu)
+            }
             if notificationsAllowed, repo.notify, let problem = repo.message {
                 current[key] = problem
             }
@@ -153,6 +168,12 @@ final class Menu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDeleg
             }
         }
         menu.addItem(.separator())
+        if running && repositories.keys.contains(where: { $0 != config.path }) {
+            addCommand("Sync All", .sync, to: menu)
+            addCommand("Pause All", .pause, to: menu)
+            addCommand("Resume All", .resume, to: menu)
+            menu.addItem(.separator())
+        }
         if brew != nil {
             for action in ServiceAction.allCases {
                 let item = menu.addItem(withTitle: action.title, action: #selector(controlService), keyEquivalent: "")
@@ -162,6 +183,7 @@ final class Menu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDeleg
             }
             menu.addItem(.separator())
         }
+        menu.addItem(withTitle: "Open Configuration", action: #selector(openConfiguration), keyEquivalent: "").target = self
         let open = menu.addItem(withTitle: "Open Error Log", action: #selector(openLog), keyEquivalent: "")
         open.target = self
         menu.addItem(.separator())
@@ -169,6 +191,77 @@ final class Menu: NSObject, NSApplicationDelegate, UNUserNotificationCenterDeleg
         exit.target = NSApp
         exit.toolTip = "Close the menu without stopping the sync service"
         status.menu = menu
+    }
+
+    private func timestamp(_ value: Int64) -> String {
+        formatter.string(from: Date(timeIntervalSince1970: TimeInterval(value)))
+    }
+
+    private func addCommand(_ title: String, _ action: MenuRequest.Action, path: String? = nil,
+                            enabled: Bool = true, to menu: NSMenu) {
+        let item = menu.addItem(withTitle: title, action: #selector(sendRequest), keyEquivalent: "")
+        item.target = self
+        item.representedObject = MenuRequest(action: action, path: path)
+        item.isEnabled = enabled
+    }
+
+    private func addRepository(_ repo: RepositoryStatus, path: String, to menu: NSMenu) {
+        let last = repo.last_success.map(timestamp) ?? "Never synced"
+        let paused = repo.paused == true
+        let summary = repo.message ?? (paused ? "Paused" : repo.syncing == true ? "Synchronizing" : last)
+        let item = menu.addItem(withTitle: "\(repo.name) · \(summary.prefix(85))", action: nil, keyEquivalent: "")
+        item.toolTip = repo.message ?? path
+        let actions = NSMenu()
+        actions.autoenablesItems = false
+        item.submenu = actions
+        actions.addItem(withTitle: "Last successful sync · \(last)", action: nil, keyEquivalent: "").isEnabled = false
+        actions.addItem(.separator())
+        addCommand("Sync Now", .sync, path: path, enabled: !paused && repo.syncing != true, to: actions)
+        addCommand(paused ? "Resume" : "Pause", paused ? .resume : .pause, path: path, to: actions)
+        for (title, selector) in [("Open Folder", #selector(openFolder)), ("Show Changes", #selector(showChanges))] {
+            let action = actions.addItem(withTitle: title, action: selector, keyEquivalent: "")
+            action.representedObject = path
+            action.target = self
+        }
+        let historyItem = actions.addItem(withTitle: "Recent Syncs", action: nil, keyEquivalent: "")
+        let recent = NSMenu()
+        historyItem.submenu = recent
+        let entries = (repo.recent ?? []).prefix(10)
+        historyItem.isEnabled = !entries.isEmpty
+        for entry in entries {
+            let changes = entry.changes
+            let title = "\(timestamp(entry.time)) · \(entry.branch) · \(entry.result) · +\(changes.added) ~\(changes.modified) −\(changes.deleted)"
+            let detail = recent.addItem(withTitle: title, action: nil, keyEquivalent: "")
+            detail.toolTip = "\(entry.duration_ms) ms · ↓ \(entry.incoming) ↑ \(entry.outgoing) · Retry \(entry.retry)"
+            detail.isEnabled = false
+        }
+    }
+
+    @objc private func sendRequest(_ item: NSMenuItem) {
+        guard let request = item.representedObject as? MenuRequest else { return }
+        do { try request.send(to: commands) }
+        catch { NSAlert(error: error).runModal() }
+    }
+
+    @objc private func openConfiguration() { NSWorkspace.shared.open(config) }
+
+    @objc private func openFolder(_ item: NSMenuItem) {
+        guard let path = item.representedObject as? String else { return }
+        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
+    }
+
+    @objc private func showChanges(_ item: NSMenuItem) {
+        guard let path = item.representedObject as? String else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let text = ServiceCommand.run(URL(fileURLWithPath: "/usr/bin/git"),
+                ["--no-optional-locks", "-C", path, "status", "--short"], capture: true)
+            DispatchQueue.main.async {
+                let alert = NSAlert()
+                alert.messageText = "Local Changes"
+                alert.informativeText = String((text ?? "").prefix(1600))
+                alert.runModal()
+            }
+        }
     }
 
     @objc private func controlService(_ item: NSMenuItem) {
@@ -215,13 +308,15 @@ enum MenuApplication {
     @MainActor
     static func main() {
         let arguments = CommandLine.arguments
-        if arguments.count == 3 || arguments.count == 4 {
+        if arguments.count == 6 {
             let app = NSApplication.shared
             app.setActivationPolicy(.accessory)
             let delegate = Menu(
                 snapshot: URL(fileURLWithPath: arguments[1]),
                 log: URL(fileURLWithPath: arguments[2]),
-                brew: arguments.count == 4 && !arguments[3].isEmpty ? URL(fileURLWithPath: arguments[3]) : nil
+                brew: arguments[3].isEmpty ? nil : URL(fileURLWithPath: arguments[3]),
+                commands: URL(fileURLWithPath: arguments[4]),
+                config: URL(fileURLWithPath: arguments[5])
             )
             app.delegate = delegate
             withExtendedLifetime(delegate) { app.run() }

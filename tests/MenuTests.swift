@@ -36,6 +36,18 @@ struct MenuTests {
         precondition(history.changes([:]).isEmpty)
         precondition(history.changes(["repo": "conflict"]) == ["repo": "conflict"])
 
+        let record = #"{"name":"Notes","notify":false,"syncing":false,"paused":true,"last_success":10,"recent":[{"branch":"main","duration_ms":33,"result":"ok","time":10,"retry":0,"incoming":1,"outgoing":0,"changes":{"added":1,"modified":0,"deleted":0}}]}"#
+        let repo = try JSONDecoder().decode(RepositoryStatus.self, from: Data(record.utf8))
+        precondition(repo.last_success == 10 && repo.paused == true)
+        precondition(repo.recent?.first?.incoming == 1)
+        let queue = url.deletingLastPathComponent().appendingPathComponent("requests")
+        try FileManager.default.createDirectory(at: queue, withIntermediateDirectories: false)
+        try MenuRequest(action: .pause, path: "/notes").send(to: queue)
+        let files = try FileManager.default.contentsOfDirectory(at: queue, includingPropertiesForKeys: nil)
+        precondition(files.count == 1)
+        let request = try JSONDecoder().decode(MenuRequest.self, from: Data(contentsOf: files[0]))
+        precondition(request.action == .pause && request.path == "/notes")
+
         let shell = URL(fileURLWithPath: "/bin/sh")
         precondition(ServiceCommand.run(shell, ["-c", "exit 0"]) == nil)
         let failure = ServiceCommand.run(shell, ["-c", "echo broken >&2; exit 1"])

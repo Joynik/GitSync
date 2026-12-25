@@ -1,3 +1,4 @@
+mod diagnostics;
 mod service;
 #[cfg(target_os = "macos")]
 mod service_macos;
@@ -5,10 +6,9 @@ mod service_status;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use gitsync::command::CommandTimeout;
 use gitsync::{
-    watch::watch_with_remote, Config, ConfigLoader, DefaultConfig, RepositoryConfig,
-    RepositorySynchronizer, SyncConfig, SyncError, WatchConfig,
+    Config, ConfigLoader, DefaultConfig, RepositoryConfig, RepositorySynchronizer, SyncError,
+    WatchConfig,
 };
 use std::env;
 use std::path::{Path, PathBuf};
@@ -75,6 +75,12 @@ enum Commands {
         /// Only check if sync is possible
         #[arg(long)]
         check_only: bool,
+        /// Inspect changes without modifying the checkout
+        #[arg(long, conflicts_with_all=["check_only","allow_deletions"])]
+        preview: bool,
+        /// Approve mass deletions for a single checkout this time
+        #[arg(long, conflicts_with = "check_only")]
+        allow_deletions: bool,
     },
 
     /// Verify repository is ready to sync
@@ -111,6 +117,16 @@ enum Commands {
         #[cfg(feature = "tray")]
         #[arg(long)]
         tray_icon: Option<String>,
+    },
+
+    /// Check Git, permissions, filters, watching and remote access
+    Doctor,
+    /// Show recent synchronization attempts
+    History {
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
     },
 
     /// Initialize config file with example
@@ -150,11 +166,19 @@ async fn main() -> process::ExitCode {
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(filter_level.to_string()));
 
-    tracing_subscriber::fmt().with_env_filter(env_filter).init();
+    let logger = tracing_subscriber::fmt().with_env_filter(env_filter);
+    if matches!(
+        cli.command,
+        Some(Commands::History { json: true, .. } | Commands::Status { json: true })
+    ) {
+        logger.with_writer(std::io::stderr).init();
+    } else {
+        logger.init();
+    }
 
     let result = run(cli).await;
     if gitsync::command::cancelled() {
-        return process::ExitCode::from(130);
+        return process::ExitCode::from(gitsync::command::exit_code());
     }
     if let Err(e) = result {
         if status_command {
@@ -183,7 +207,10 @@ async fn run(cli: Cli) -> Result<()> {
     }
     // Handle init command first (doesn't need repo)
     if let Some(Commands::Init { force }) = &cli.command {
-        let config_path = gitsync::config::default_config_path()?;
+        let config_path = match &cli.config {
+            Some(path) => PathBuf::from(path),
+            None => gitsync::config::default_config_path()?,
+        };
         if !write_config(&config_path, *force)? {
             anyhow::bail!(
                 "Config file already exists at {:?}. Use --force to overwrite.",
@@ -209,8 +236,25 @@ async fn run(cli: Cli) -> Result<()> {
         return service_status::print(&loader.config_path()?, json);
     }
 
+    if let Some(Commands::History { json, limit }) = cli.command {
+        return diagnostics::history(repo_path, &loader, json, limit);
+    }
+    if repo_path.is_none()
+        && matches!(
+            cli.command,
+            Some(Commands::Sync {
+                allow_deletions: true,
+                ..
+            })
+        )
+    {
+        anyhow::bail!("Select one repository path to confirm deletions");
+    }
     if !cli.dry_run && matches!(cli.command, None | Some(Commands::Watch { .. })) {
         let config_path = loader.config_path()?;
+        if let Some(repo) = &repo_path {
+            diagnostics::check_location(repo, &config_path)?;
+        }
         write_config(&config_path, false)
             .with_context(|| format!("Could not initialize config at {}", config_path.display()))?;
     }
@@ -226,23 +270,33 @@ async fn run(cli: Cli) -> Result<()> {
             run_for_configured_repositories(&cli, &loader).await
         }
     };
+    let interrupt = shutdown_signal()?;
+    tokio::select! {
+        result=operation=>result,
+        result=interrupt=>{result?;Ok(())}
+    }
+}
+
+// Cancel active commands even while the caller waits for workers to finish a reload.
+fn shutdown_signal() -> Result<tokio::task::JoinHandle<()>> {
     #[cfg(unix)]
     {
-        // Register before starting Git. The CLI can be blocked in a synchronous
-        // command, so a runtime worker must signal cancellation independently.
         use tokio::signal::unix::{signal, SignalKind};
-        let mut signal = signal(SignalKind::interrupt())?;
-        let interrupt = tokio::spawn(async move {
-            signal.recv().await;
-            gitsync::command::cancel_commands();
-        });
-        tokio::select! {
-            result=operation=>result,
-            result=interrupt=>{result?;Ok(())}
-        }
+        let mut term = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        Ok(tokio::spawn(async move {
+            tokio::select! {
+                _ = term.recv() => gitsync::command::terminate_commands(),
+                _ = interrupt.recv() => gitsync::command::cancel_commands(),
+            }
+        }))
     }
     #[cfg(not(unix))]
-    operation.await
+    Ok(tokio::spawn(async {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            gitsync::command::cancel_commands();
+        }
+    }))
 }
 
 fn resolve_repo_path(cli: &Cli) -> Option<PathBuf> {
@@ -279,7 +333,9 @@ fn configured_repositories_for_command(
                 watched
             }
         }
-        Some(Commands::Check) | Some(Commands::Sync { .. }) => config
+        Some(
+            Commands::Doctor | Commands::History { .. } | Commands::Check | Commands::Sync { .. },
+        ) => config
             .repositories
             .iter()
             .map(|repo| repo.path.clone())
@@ -380,8 +436,27 @@ fn watch_settings(cli: &Cli, defaults: &DefaultConfig, repo: &RepositoryConfig) 
 async fn run_for_single_repo(cli: &Cli, loader: &ConfigLoader, repo_path: PathBuf) -> Result<()> {
     // Ensure the repository exists (clone if needed)
     let repo_config = loader.load_for_repo(&repo_path)?;
-    if cli.dry_run && !repo_path.join(".git").exists() {
-        anyhow::bail!("Dry run requires an existing local Git repository");
+    let mut policy = loader.shared_config()?.defaults.policy(&repo_config)?;
+    if matches!(cli.command, Some(Commands::Doctor)) {
+        return diagnostics::doctor(&repo_path, loader, cli, &repo_config, policy);
+    }
+    let inspect = cli.dry_run
+        || matches!(
+            cli.command,
+            Some(
+                Commands::Check
+                    | Commands::Sync {
+                        check_only: true,
+                        ..
+                    }
+                    | Commands::Sync { preview: true, .. }
+            )
+        );
+    if inspect && !repo_path.join(".git").exists() {
+        anyhow::bail!("Preview or check requires an existing local Git repository");
+    }
+    if !inspect {
+        diagnostics::check_location(&repo_path, &loader.config_path()?)?;
     }
     ensure_repository_exists(&repo_path, repo_config.uri.as_deref())?;
 
@@ -401,8 +476,33 @@ async fn run_for_single_repo(cli: &Cli, loader: &ConfigLoader, repo_path: PathBu
     }
 
     match &cli.command {
-        Some(Commands::Check) => run_sync(&repo_path, sync_config, true),
-        Some(Commands::Sync { check_only }) => run_sync(&repo_path, sync_config, *check_only),
+        Some(Commands::Check | Commands::Sync { .. }) => {
+            policy.allow_deletions = matches!(
+                cli.command,
+                Some(Commands::Sync {
+                    allow_deletions: true,
+                    ..
+                })
+            );
+            let mut sync =
+                RepositorySynchronizer::new_with_detected_branch(&repo_path, sync_config)?
+                    .with_policy(policy);
+            match cli.command {
+                Some(Commands::Sync { preview: true, .. }) => println!("{}", sync.preview()?),
+                Some(Commands::Sync {
+                    check_only: false, ..
+                }) => {
+                    sync.sync_recorded(None)?;
+                    println!("Sync completed successfully");
+                }
+                _ => {
+                    sync.sync(true)?;
+                    println!("Check passed - repository is ready to sync");
+                }
+            }
+            Ok(())
+        }
+        Some(Commands::Doctor | Commands::History { .. }) => unreachable!(),
         None | Some(Commands::Watch { .. }) => {
             let config = loader.shared_config()?;
             let watch_config = watch_settings(cli, &config.defaults, &repo_config);
@@ -417,12 +517,13 @@ async fn run_for_single_repo(cli: &Cli, loader: &ConfigLoader, repo_path: PathBu
             };
             let interval_ms = watch_config.periodic_sync_interval_ms;
             info!(dry_run = cli.dry_run, "Starting watch mode");
-            watch_with_remote(
+            gitsync::watch::watch_with_policy(
                 &repo_path,
                 sync_config,
                 watch_config,
                 interval_ms,
                 repo_config.uri,
+                policy,
             )
             .await
             .map_err(|e| anyhow::anyhow!(e))
@@ -446,24 +547,22 @@ async fn run_for_configured_repositories(cli: &Cli, loader: &ConfigLoader) -> Re
         repo_paths.len()
     );
 
+    let mut failures = 0;
     for path in repo_paths {
-        run_for_single_repo(cli, loader, path).await?;
+        if let Err(error) = run_for_single_repo(cli, loader, path).await {
+            if !matches!(cli.command, Some(Commands::Doctor)) {
+                return Err(error);
+            }
+            eprintln!("{error:#}");
+            failures += 1;
+        }
     }
+    anyhow::ensure!(failures == 0, "{failures} repositories failed diagnostics");
     Ok(())
 }
 
 fn print_version() -> Result<()> {
     println!("gitsync {CLI_VERSION}");
-    Ok(())
-}
-
-fn run_sync(repo_path: &Path, config: SyncConfig, check_only: bool) -> Result<()> {
-    RepositorySynchronizer::new_with_detected_branch(repo_path, config)?.sync(check_only)?;
-    if check_only {
-        println!("Check passed - repository is ready to sync");
-    } else {
-        println!("Sync completed successfully");
-    }
     Ok(())
 }
 
@@ -536,50 +635,8 @@ fn ensure_repository_exists(repo_path: &Path, configured_uri: Option<&str>) -> R
 
     info!("Cloning repository to {:?}", repo_path);
 
-    // Create parent directory if needed
-    if let Some(parent) = repo_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    // Clone the repository using git command
-    let output = std::process::Command::new("git")
-        .args(["clone", "--"])
-        .arg(&repo_url)
-        .arg(repo_path)
-        .bounded_output()?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow::anyhow!("Failed to clone repository: {}", stderr));
-    }
-
+    gitsync::provision::clone_checkout(repo_path, &repo_url, None)?;
     info!("Successfully cloned repository to {:?}", repo_path);
-
-    // Set up push remote for the current branch (like the original script does)
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_path)
-        .arg("symbolic-ref")
-        .arg("-q")
-        .arg("HEAD")
-        .bounded_output()?;
-
-    if output.status.success() {
-        let branch = String::from_utf8_lossy(&output.stdout);
-        let branch = branch.trim().split('/').next_back().unwrap_or("main");
-
-        // Set the pushRemote for the branch
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo_path)
-            .arg("config")
-            .arg("--add")
-            .arg(format!("branch.{}.pushRemote", branch))
-            .arg("origin")
-            .bounded_output()?;
-
-        info!("Configured push remote for branch {}", branch);
-    }
 
     Ok(())
 }

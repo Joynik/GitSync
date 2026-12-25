@@ -500,3 +500,446 @@ exit 1
     );
     Ok(())
 }
+
+#[test]
+fn preserves_unrelated_log_and_keeps_config_out_of_commits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    checkout(root)?;
+    let config = root.join("local/config.toml");
+    fs::rename(root.join("config.toml"), &config)?;
+    let log = root.join("local/errors.log");
+    fs::write(&log, "unrelated")?;
+    let output = root.join("stdout");
+    let _service = Service(
+        watch_command(&config)
+            .args(["watch", "--interval", "0"])
+            .stdout(fs::File::create(&output)?)
+            .spawn()?,
+    );
+    wait_for("status published", || {
+        config.with_added_extension("status.json").exists()
+    });
+    assert_eq!(fs::read_to_string(&log)?, "unrelated");
+    wait_for("unsafe directory reported", || {
+        fs::read_to_string(&output).is_ok_and(|s| s.contains("outside the repository"))
+    });
+    assert_eq!(
+        git(&root.join("remote"), &["ls-tree", "--name-only", "main"])?,
+        "file\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn service_does_not_push_after_pure_fast_forward() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    checkout(root)?;
+    git(root, &["clone", "remote", "other"])?;
+    fs::write(root.join("other/file"), "remote")?;
+    git(&root.join("other"), &["commit", "-am", "next"])?;
+    git(&root.join("other"), &["push"])?;
+    let hook = root.join("local/.git/hooks/pre-push");
+    fs::write(&hook, "#!/bin/sh\ntouch .git/extra-push\nexit 1\n")?;
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+    let config = root.join("config.toml");
+    let _service = Service(
+        watch_command(&config)
+            .arg("watch")
+            .stdout(Stdio::null())
+            .spawn()?,
+    );
+    wait_for("completed", || {
+        fs::read_to_string(root.join("local/file")).is_ok_and(|x| x == "remote")
+            && fs::read_to_string(config.with_added_extension("status.json"))
+                .is_ok_and(|x| x.contains("\"syncing\":false"))
+    });
+    assert!(!root.join("local/.git/extra-push").exists());
+    Ok(())
+}
+
+#[test]
+fn service_handles_termination_during_hook() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    checkout(root)?;
+    let hook = root.join("local/.git/hooks/pre-push");
+    fs::write(&hook, "#!/bin/sh\ntouch .git/busy\nsleep 2\n")?;
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+    fs::write(root.join("local/file"), "pending")?;
+    let mut service = Service(
+        watch_command(&root.join("config.toml"))
+            .arg("watch")
+            .stdout(Stdio::null())
+            .spawn()?,
+    );
+    wait_for("hook running", || root.join("local/.git/busy").exists());
+    assert!(Command::new("kill")
+        .arg("-TERM")
+        .arg(service.0.id().to_string())
+        .status()?
+        .success());
+    assert_eq!(service.0.wait()?.code(), Some(143));
+    assert_eq!(
+        git(&root.join("remote"), &["show", "main:file"])?,
+        "initial"
+    );
+    Ok(())
+}
+
+#[test]
+fn reload_keeps_pending_work_when_only_a_comment_changes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    checkout(root)?;
+    let config = root.join("config.toml");
+    let output = root.join("watch.log");
+    let _service = Service(
+        watch_command(&config)
+            .args([
+                "watch",
+                "--interval",
+                "0",
+                "--no-initial-sync",
+                "--debounce",
+                "2",
+            ])
+            .stdout(fs::File::create(&output)?)
+            .spawn()?,
+    );
+    wait_for("ready", || {
+        fs::read_to_string(&output).is_ok_and(|s| s.contains("Watching for changes"))
+    });
+    fs::write(root.join("local/file"), "queued")?;
+    let updated = fs::read_to_string(&config)? + "\n# note\n";
+    fs::write(&config, updated)?;
+    wait_for("queued update", || {
+        git(&root.join("remote"), &["show", "main:file"]).is_ok_and(|s| s == "queued")
+    });
+    assert_eq!(
+        fs::read_to_string(&output)?
+            .matches("Watching for changes")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn preview_limits_history_and_confirmation_are_consistent() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    checkout(root)?;
+    let config = root.join("config.toml");
+    let local = root.join("local");
+    let run = |args: &[&str]| watch_command(&config).arg(&local).args(args).output();
+    let old = git(&local, &["rev-parse", "HEAD"])?;
+    fs::write(&config,format!("[defaults]\nmax_deleted_files=1\nexclude_patterns=['*.skip']\n[[repositories]]\npath={local:?}\n"))?;
+    fs::remove_file(local.join("file"))?;
+    fs::write(local.join("private.skip"), "excluded")?;
+    let preview = run(&["sync", "--preview"])?;
+    assert!(preview.status.success(), "{preview:?}");
+    let report = String::from_utf8(preview.stdout)?;
+    assert!(
+        report.contains("Deleted: 1")
+            && report.contains("Excluded: 1")
+            && report.contains("Deletion guard"),
+        "{report}"
+    );
+    assert!(!local.join(".git/gitsync-history.json").exists());
+    assert!(!run(&["sync"])?.status.success());
+    assert_eq!(old, git(&local, &["rev-parse", "HEAD"])?);
+    git(&local, &["diff", "--cached", "--quiet"])?;
+    assert!(run(&["sync", "--allow-deletions"])?.status.success());
+    assert!(git(&root.join("remote"), &["ls-tree", "--name-only", "main"])?.is_empty());
+    let json: serde_json::Value = serde_json::from_slice(&run(&["history", "--json"])?.stdout)?;
+    let entries = json.as_object().unwrap().values().next().unwrap()["entries"]
+        .as_array()
+        .unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["changes"]["deleted"], 1);
+    assert_eq!(entries[0]["result"], "ok");
+    assert!(run(&["doctor"])?.status.success());
+    Ok(())
+}
+
+#[test]
+fn preview_fetches_new_commits_outside_original_repository() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    checkout(root)?;
+    let local = root.join("local");
+    let old = git(&local, &["rev-parse", "origin/main"])?;
+    git(root, &["clone", "remote", "other"])?;
+    fs::write(root.join("other/file"), "other")?;
+    git(&root.join("other"), &["commit", "-am", "change"])?;
+    git(&root.join("other"), &["push"])?;
+    let preview = watch_command(&root.join("config.toml"))
+        .arg(&local)
+        .args(["sync", "--preview"])
+        .output()?;
+    assert!(preview.status.success(), "{preview:?}");
+    assert!(String::from_utf8(preview.stdout)?.contains("Incoming: 1"));
+    assert_eq!(git(&local, &["rev-parse", "origin/main"])?, old);
+    assert_eq!(fs::read_to_string(local.join("file"))?, "initial");
+    Ok(())
+}
+
+#[test]
+fn offline_commits_wait_for_the_same_remote_and_resume() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    checkout(root)?;
+    let config = root.join("config.toml");
+    let local = root.join("local");
+    git(&local, &["config", "user.name", "Test"])?;
+    git(&local, &["config", "user.email", "test@example.com"])?;
+    let run = || watch_command(&config).arg(&local).arg("sync").output();
+    let before = git(&local, &["rev-parse", "HEAD"])?;
+    fs::rename(root.join("remote"), root.join("away"))?;
+    fs::write(local.join("file"), "offline")?;
+    assert!(!run()?.status.success());
+    assert_eq!(git(&local, &["rev-parse", "HEAD"])?, before);
+    fs::write(
+        &config,
+        fs::read_to_string(&config)? + "\noffline_commits=true\n",
+    )?;
+    assert!(!run()?.status.success());
+    assert_ne!(git(&local, &["rev-parse", "HEAD"])?, before);
+    fs::rename(root.join("away"), root.join("remote"))?;
+    assert!(run()?.status.success());
+    assert_eq!(
+        git(&root.join("remote"), &["show", "main:file"])?,
+        "offline"
+    );
+    Ok(())
+}
+
+#[test]
+fn size_and_percentage_guards_block_unattended_publication() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    checkout(root)?;
+    let config = root.join("config.toml");
+    let local = root.join("local");
+    fs::write(
+        &config,
+        fs::read_to_string(&config)? + "\nmax_file_size_mb=1\nmax_deleted_percent=50\n",
+    )?;
+    let run = || watch_command(&config).arg(&local).arg("sync").output();
+    let before = git(&local, &["rev-parse", "HEAD"])?;
+    fs::File::create(local.join("large"))?.set_len(1024 * 1024 + 1)?;
+    assert!(!run()?.status.success());
+    assert_eq!(git(&local, &["rev-parse", "HEAD"])?, before);
+    fs::remove_file(local.join("large"))?;
+    for name in ["a", "b", "c"] {
+        fs::write(local.join(name), name)?;
+    }
+    assert!(run()?.status.success());
+    let before = git(&local, &["rev-parse", "HEAD"])?;
+    for name in ["a", "b"] {
+        fs::remove_file(local.join(name))?;
+    }
+    assert!(!run()?.status.success());
+    assert_eq!(git(&local, &["rev-parse", "HEAD"])?, before);
+    git(&local, &["commit", "-am", "delete"])?;
+    assert!(!run()?.status.success());
+    assert_eq!(git(&root.join("remote"), &["rev-parse", "main"])?, before);
+    Ok(())
+}
+
+#[test]
+fn history_json_with_config_is_machine_readable_and_bounded() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    checkout(root)?;
+    let config = root.join("config.toml");
+    for _ in 0..11 {
+        assert!(watch_command(&config)
+            .arg("sync")
+            .output()?
+            .status
+            .success());
+    }
+    let output = watch_command(&config)
+        .args(["history", "--json"])
+        .output()?;
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let row = rows.as_object().unwrap().values().next().unwrap();
+    assert_eq!(row["entries"].as_array().unwrap().len(), 10);
+    assert!(row["last_success"].is_number());
+    Ok(())
+}
+
+#[test]
+fn preview_reports_committed_deletions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    checkout(root)?;
+    let local = root.join("local");
+    let config = root.join("config.toml");
+    fs::write(
+        &config,
+        fs::read_to_string(&config)? + "max_deleted_files=1\n",
+    )?;
+    git(&local, &["rm", "file"])?;
+    git(&local, &["commit", "-m", "remove"])?;
+    let output = watch_command(&config)
+        .arg(&local)
+        .args(["sync", "--preview"])
+        .output()?;
+    let report = String::from_utf8(output.stdout)?;
+    assert!(report.contains("Deletion guard"), "{report}");
+    Ok(())
+}
+
+#[test]
+fn replacing_a_file_with_a_directory_does_not_stage_excluded_children() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    checkout(root)?;
+    let config = root.join("config.toml");
+    fs::write(
+        &config,
+        fs::read_to_string(&config)? + "exclude_patterns=['*.skip']\n",
+    )?;
+    let local = root.join("local");
+    fs::remove_file(local.join("file"))?;
+    fs::create_dir(local.join("file"))?;
+    fs::write(local.join("file/private.skip"), "private")?;
+    let output = watch_command(&config).arg(&local).arg("sync").output()?;
+    let tree = git(
+        &root.join("remote"),
+        &["ls-tree", "-r", "--name-only", "main"],
+    )?;
+    assert!(!tree.contains("private.skip"), "{tree}");
+    assert!(output.status.success(), "{output:?}");
+    assert!(local.join("file/private.skip").exists());
+    Ok(())
+}
+
+#[test]
+fn history_keeps_available_entries_if_a_checkout_is_missing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    checkout(root)?;
+    let config = root.join("config.toml");
+    assert!(watch_command(&config)
+        .arg("sync")
+        .output()?
+        .status
+        .success());
+    fs::write(
+        &config,
+        fs::read_to_string(&config)?
+            + &format!("\n[[repositories]]\npath={:?}\n", root.join("missing")),
+    )?;
+    let output = watch_command(&config)
+        .args(["history", "--json"])
+        .output()?;
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        rows[root.join("local").to_str().unwrap()]["entries"][0]["result"],
+        "ok"
+    );
+    assert!(!output.status.success());
+    Ok(())
+}
+
+#[test]
+fn incoming_deletions_need_confirmation_before_checkout() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    checkout(root)?;
+    let local = root.join("local");
+    let config = root.join("config.toml");
+    fs::write(
+        &config,
+        fs::read_to_string(&config)? + "max_deleted_files=1\n",
+    )?;
+    git(root, &["clone", "remote", "peer"])?;
+    let peer = root.join("peer");
+    git(&peer, &["rm", "file"])?;
+    git(&peer, &["commit", "-m", "remote delete"])?;
+    git(&peer, &["push"])?;
+    let run = |args: &[&str]| {
+        watch_command(&config)
+            .arg(&local)
+            .arg("sync")
+            .args(args)
+            .output()
+    };
+    assert!(!run(&[])?.status.success());
+    assert_eq!(fs::read_to_string(local.join("file"))?, "initial");
+    assert!(String::from_utf8(run(&["--preview"])?.stdout)?.contains("Deletion guard"));
+    assert!(run(&["--allow-deletions"])?.status.success());
+    assert!(!local.join("file").exists());
+    Ok(())
+}
+
+#[test]
+fn service_cancels_active_push_during_reload() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    checkout(root)?;
+    let config = root.join("config.toml");
+    let hook = root.join("local/.git/hooks/pre-push");
+    fs::write(&hook, "#!/bin/sh\ntouch .git/active\nsleep 4\n")?;
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+    fs::write(root.join("local/file"), "pending")?;
+    let mut service = Service(
+        watch_command(&config)
+            .arg("watch")
+            .stdout(Stdio::null())
+            .spawn()?,
+    );
+    wait_for("hook", || root.join("local/.git/active").exists());
+    fs::write(&config, "# removed\n")?;
+    wait_for("reloaded defaults", || {
+        fs::read_to_string(&config).is_ok_and(|s| s.contains("sync_interval"))
+    });
+    assert!(Command::new("kill")
+        .arg("-TERM")
+        .arg(service.0.id().to_string())
+        .status()?
+        .success());
+    assert_eq!(service.0.wait()?.code(), Some(143));
+    assert_eq!(
+        git(&root.join("remote"), &["show", "main:file"])?,
+        "initial"
+    );
+    Ok(())
+}
+
+#[test]
+fn menu_can_open_a_relative_checkout_from_a_different_working_directory() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    checkout(root)?;
+    let config = root.join("config.toml");
+    fs::write(&config, "[[repositories]]\npath='local'\n")?;
+    let _service = Service(
+        watch_command(&config)
+            .current_dir(root)
+            .args(["watch", "--no-initial-sync", "--interval", "0"])
+            .stdout(Stdio::null())
+            .spawn()?,
+    );
+    let read = || -> Option<serde_json::Value> {
+        let data = fs::read(config.with_added_extension("status.json")).ok()?;
+        serde_json::from_slice(&data).ok()
+    };
+    wait_for("first checkout in snapshot", || {
+        read().is_some_and(|v| v["repositories"].as_object().is_some_and(|r| !r.is_empty()))
+    });
+    let snapshot = read().unwrap();
+    let paths = snapshot["repositories"].as_object().unwrap();
+    let path = Path::new(paths.keys().next().unwrap());
+    assert!(path.is_absolute(), "{path:?}");
+    assert_eq!(path.canonicalize()?, root.join("local").canonicalize()?);
+    Ok(())
+}

@@ -17,6 +17,10 @@ impl EventFilter {
     }
 
     pub(super) fn should_process_event(&mut self, event: &Event) -> bool {
+        if event.need_rescan() {
+            self.repo = None;
+            return true;
+        }
         if !Self::is_relevant_change(event) {
             return false;
         }
@@ -54,10 +58,11 @@ impl EventFilter {
     }
 
     pub(super) fn is_relevant_change(event: &Event) -> bool {
-        matches!(
-            event.kind,
-            EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-        )
+        event.need_rescan()
+            || matches!(
+                event.kind,
+                EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+            )
     }
 }
 
@@ -88,4 +93,12 @@ mod tests {
         std::fs::write(root.join(".gitignore"), "*.tmp\nfile\n").unwrap();
         assert!(!filter.should_process_event(&rename("file", "b.tmp")));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn rescan_without_paths_triggers_sync() {
+    let mut filter = EventFilter::new(PathBuf::from("."));
+    assert!(filter
+        .should_process_event(&Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)));
 }

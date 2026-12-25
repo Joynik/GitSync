@@ -38,8 +38,17 @@ mise run build
 # Check whether a one-time sync can run.
 ./target/debug/gitsync /path/to/repo sync --check-only
 
+# Inspect local changes, remote commits and possible conflicts.
+./target/debug/gitsync /path/to/repo sync --preview
+
 # Sync once.
 ./target/debug/gitsync /path/to/repo sync
+
+# Check Git, permissions, filters, file monitoring and remote read access.
+./target/debug/gitsync /path/to/repo doctor
+
+# Show the last successful sync and the ten latest attempts.
+./target/debug/gitsync /path/to/repo history --limit 10
 
 # Watch without syncing.
 ./target/debug/gitsync /path/to/repo watch --dry-run
@@ -61,6 +70,14 @@ and push. GitSync compares the current branch with the same branch on that remot
 Pass `--watch-path` once per repository-relative path to limit what watch mode monitors. Use
 `watch --help` for timing options.
 
+Use `sync --preview` to inspect the remote without moving local references or changing the index.
+GitSync downloads missing commits into temporary storage. Conflict estimates compare committed
+trees. Review uncommitted edits separately. Use `check` for a local readiness check.
+
+GitSync stores up to 100 attempts per checkout in the Git directory. Each entry includes the time,
+branch, result, duration, file counts and commit counts. Use `history --json` for scripts. Without a
+path, GitSync reports available histories and returns an error if any checkout is unavailable.
+
 ## Configuration
 
 Outside preview mode, watch creates `~/.config/gitsync/config.toml` if it is missing. This also
@@ -76,6 +93,12 @@ changes automatically and adds missing default settings while preserving your va
 [defaults]
 remote = "origin"
 sync_new_files = true
+max_parallel_syncs = 4
+max_deleted_files = 100
+max_deleted_percent = 30
+max_file_size_mb = 100
+exclude_patterns = []
+offline_commits = false
 
 [[repositories]]
 name = "notes"
@@ -84,6 +107,19 @@ uri = "https://github.com/your-account/notes.git"
 create = false
 watch = true
 ```
+
+Keep the configuration outside every watched folder. The service limits concurrent operations with
+`max_parallel_syncs`. Override the other settings per repository as needed.
+
+- GitSync stops at 100 deletions or 30% of tracked files by default. The percentage applies from two
+  deletions. GitSync checks local edits, outgoing commits and incoming changes. Review the preview
+  and run `gitsync /path/to/repo sync --allow-deletions` to approve one sync.
+- GitSync stops before staging files over 100 MiB. Set any individual size or deletion limit to zero
+  to disable that limit.
+- Use `exclude_patterns = ["*.tmp", "cache/*"]` to exclude paths from automatic commits. Unstage
+  excluded files before syncing. These patterns do not remove files from Git history.
+- Enable `offline_commits` to save local commits when a fetch fails in an existing checkout. Watch
+  mode retries automatically. The attempt remains unsuccessful until sync completes.
 
 With no repository path, `check` and `sync` use all configured repositories. In the same case,
 `watch` uses repositories marked with `watch = true`, or all configured repositories if none have
@@ -106,12 +142,17 @@ reuses an existing repository even when `create = true`. GitSync also supports c
 
 GitSync commits new files and deletions. Add local-only files to `.gitignore`. If Git cannot merge
 changes, GitSync leaves the merge in progress and records the affected files and resolution commands
-in `errors.log` next to the TOML. Finish the merge and the service resumes synchronization. The
-error log shows current errors and clears each entry once GitSync confirms recovery.
+in `<config path>.errors.log`. Finish the merge and the service resumes synchronization. The error
+log shows current errors and clears each entry once GitSync confirms recovery.
 
 On macOS, the service opens a GitSync icon in the menu bar. Allow notifications for conflict alerts.
 Click the notification or **Open Error Log** in the menu to see what to do. Set `GIT_SYNC_NO_MENU=1`
 in the service environment if you run without a graphical session.
+
+Open a repository submenu to see the last successful sync and ten recent attempts. Use it to sync,
+pause, resume, open the folder or review local changes. The menu also has controls for all
+repositories. Pausing lets an active operation finish. The macOS pause lasts for the service
+session.
 
 If you installed GitSync with Homebrew, the macOS menu can start, restart, or stop the service. The
 menu stays available when you stop the service. The heading shows the running service version or the

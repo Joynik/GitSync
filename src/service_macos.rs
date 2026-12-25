@@ -82,7 +82,13 @@ impl Homebrew {
     }
 }
 
-pub fn launch(snapshot: &Path, log: &Path, brew: Option<&Path>) -> Result<()> {
+pub fn launch(
+    snapshot: &Path,
+    log: &Path,
+    brew: Option<&Path>,
+    commands: &Path,
+    config: &Path,
+) -> Result<()> {
     let bundle = application_directory()?.join("GitSync.app");
     install_menu(&bundle)?;
     let launched = Command::new("/usr/bin/open")
@@ -92,6 +98,8 @@ pub fn launch(snapshot: &Path, log: &Path, brew: Option<&Path>) -> Result<()> {
         .arg(snapshot)
         .arg(log)
         .arg(brew.unwrap_or_else(|| Path::new("")))
+        .arg(commands)
+        .arg(config)
         .status()?;
     if !launched.success() {
         bail!("The macOS graphical session could not open the GitSync menu app");

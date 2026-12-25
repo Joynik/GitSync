@@ -1005,3 +1005,301 @@ fn service_sigint_does_not_report_sync_failure() -> Result<()> {
     );
     Ok(())
 }
+
+fn seeded() -> Result<TestRepoSetup> {
+    let s = TestRepoSetup::new()?;
+    s.commit_file("file", "base", "base")?;
+    s.push()?;
+    Ok(s)
+}
+
+fn sync_repo(s: &TestRepoSetup) -> gitsync::Result<()> {
+    RepositorySynchronizer::new(&s.local_path, SyncConfig::default())?.sync(false)
+}
+
+#[test]
+fn rebase_preserves_private_file() -> Result<()> {
+    let s = seeded()?;
+    s.commit_file(".gitignore", "private\n", "ignore")?;
+    s.push()?;
+    let other = s.create_second_clone("other")?;
+    std::fs::write(other.join("private"), "remote")?;
+    run_git_command(&other, &["add", "-f", "private"])?;
+    run_git_command(&other, &["commit", "-m", "remote"])?;
+    s.push_from(&other)?;
+    std::fs::write(s.local_path.join("private"), "secret")?;
+    s.commit_file("file", "local", "local")?;
+    let before = s.tips()?;
+    let status = || -> Result<Vec<_>> {
+        Ok(git2::Repository::open(&s.local_path)?
+            .statuses(None)?
+            .iter()
+            .map(|entry| (entry.path_bytes().to_owned(), entry.status()))
+            .collect())
+    };
+    let initial = status()?;
+    assert!(sync_repo(&s).is_err());
+    assert_eq!(s.tips()?, before);
+    assert_eq!(s.get_current_branch()?, "master");
+    s.assert_file_content("private", "secret")?;
+    assert_eq!(
+        git2::Repository::open(&s.local_path)?.state(),
+        git2::RepositoryState::Clean
+    );
+    assert_eq!(status()?, initial);
+    Ok(())
+}
+
+#[test]
+fn local_merge_changes_are_never_silently_dropped() -> Result<()> {
+    let s = seeded()?;
+    let other = s.create_second_clone("other")?;
+    s.create_branch("side")?;
+    s.commit_file("side", "side", "side")?;
+    s.checkout_branch("master")?;
+    s.commit_file("local", "local", "local")?;
+    run_git_command(&s.local_path, &["merge", "--no-commit", "side"])?;
+    s.commit_file("resolution", "manual", "manual")?;
+    s.commit_file_in(&other, "remote", "remote", "remote")?;
+    s.push_from(&other)?;
+    let before = s.tips()?;
+    assert!(matches!(
+        sync_repo(&s),
+        Err(SyncError::ManualInterventionRequired { .. })
+    ));
+    s.assert_conflict_preserved(before, "resolution", b"manual")?;
+    Ok(())
+}
+
+#[test]
+fn implicit_fallback_target_survives_restart() -> Result<()> {
+    let s = seeded()?;
+    let before = git_rev_parse(&s.remote_path, "master")?;
+    s.create_branch("feature")?;
+    run_git_command(&s.local_path, &["push", "-u", "origin", "feature"])?;
+    let second = s.create_second_clone("other")?;
+    run_git_command(&second, &["checkout", "feature"])?;
+    s.commit_file_in(&second, "file", "other", "other")?;
+    run_git_command(&second, &["push", "origin", "feature"])?;
+    s.commit_file("file", "feature", "feature")?;
+    for _ in 0..2 {
+        RepositorySynchronizer::new(
+            &s.local_path,
+            SyncConfig {
+                conflict_branch: true,
+                ..Default::default()
+            },
+        )?
+        .sync(false)?;
+    }
+    assert_eq!(git_rev_parse(&s.remote_path, "master")?, before);
+    assert!(s.get_current_branch()?.starts_with("git-sync/"));
+    Ok(())
+}
+
+#[test]
+fn return_refuses_a_branch_in_another_worktree() -> Result<()> {
+    let (s, mut sync) = fallback_setup()?;
+    let second = s.temp_dir.path().join("wt");
+    run_git_command(
+        &s.local_path,
+        &["worktree", "add", second.to_str().unwrap(), "master"],
+    )?;
+    s.commit_file("new", "new", "new")?;
+    assert!(sync.sync(false).is_err());
+    assert_eq!(s.get_current_branch()?, "git-sync/test");
+    run_git_command(&second, &["diff", "--cached", "--quiet"])?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn mandatory_clean_filter_runs_before_publication() -> Result<()> {
+    let s = seeded()?;
+    run_git_command(
+        &s.local_path,
+        &["config", "filter.test.clean", "tr a-z A-Z"],
+    )?;
+    run_git_command(
+        &s.local_path,
+        &["config", "filter.test.smudge", "tr A-Z a-z"],
+    )?;
+    run_git_command(&s.local_path, &["config", "filter.test.required", "true"])?;
+    s.commit_file(".gitattributes", "*.txt filter=test\n", "attributes")?;
+    std::fs::write(s.local_path.join("note.txt"), "lowercase")?;
+    sync_repo(&s)?;
+    let repo = git2::Repository::open_bare(&s.remote_path)?;
+    assert_eq!(
+        repo.revparse_single("master:note.txt")?
+            .as_blob()
+            .unwrap()
+            .content(),
+        b"LOWERCASE"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn first_push_retries_without_recreating_published_branch() -> Result<()> {
+    let s = TestRepoSetup::new()?;
+    std::fs::write(s.local_path.join("new"), "new")?;
+    install_hook(&s, "pre-push", "exit 1")?;
+    assert!(sync_repo(&s).is_err());
+    std::fs::remove_file(s.local_path.join(".git/hooks/pre-push"))?;
+    sync_repo(&s)?;
+    assert_eq!(
+        git_rev_parse(&s.local_path, "HEAD")?,
+        git_rev_parse(&s.remote_path, "master")?
+    );
+    Ok(())
+}
+
+#[test]
+fn unborn_local_head_must_not_report_success_with_remote_history() -> Result<()> {
+    let s = TestRepoSetup::new()?;
+    let second = s.create_second_clone("second")?;
+    s.commit_file_in(&second, "file", "remote", "remote")?;
+    s.push_from(&second)?;
+    assert!(sync_repo(&s).is_err());
+    Ok(())
+}
+
+#[test]
+fn alternate_init_does_not_replace_default_config() -> Result<()> {
+    let s = TestRepoSetup::new()?;
+    let home = s.temp_dir.path();
+    let default = home.join(".config/gitsync/config.toml");
+    std::fs::create_dir_all(default.parent().unwrap())?;
+    std::fs::write(&default, "original")?;
+    assert!(cli(&s)
+        .env("HOME", home)
+        .args(["init", "--force"])
+        .output()?
+        .status
+        .success());
+    assert_eq!(std::fs::read_to_string(default)?, "original");
+    assert!(home.join("config.toml").exists());
+    Ok(())
+}
+
+#[test]
+fn checks_do_not_clone_missing_checkout() -> Result<()> {
+    let s = seeded()?;
+    let missing = s.temp_dir.path().join("missing");
+    std::fs::write(
+        s.temp_dir.path().join("config.toml"),
+        format!(
+            "[[repositories]]\npath={missing:?}\nuri={:?}",
+            s.remote_path
+        ),
+    )?;
+    for args in [&["check"][..], &["sync", "--check-only"]] {
+        let out = cli(&s).args(args).output()?;
+        assert!(!missing.exists());
+        assert!(!out.status.success());
+    }
+    Ok(())
+}
+
+#[test]
+fn check_requires_selected_remote() -> Result<()> {
+    let s = seeded()?;
+    assert!(!cli(&s)
+        .arg(&s.local_path)
+        .args(["check", "--remote", "absent"])
+        .output()?
+        .status
+        .success());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn rejected_hook_message_is_not_a_clean_tree() -> Result<()> {
+    let s = seeded()?;
+    install_hook(
+        &s,
+        "pre-commit",
+        "echo 'pre-commit failed: nothing to commit until checks pass' >&2; exit 1",
+    )?;
+    std::fs::write(s.local_path.join("file"), "modified")?;
+    assert!(sync_repo(&s).is_err());
+    Ok(())
+}
+
+#[test]
+fn push_with_narrow_fetch_mapping_updates_tracking_ref() -> Result<()> {
+    let s = seeded()?;
+    run_git_command(
+        &s.local_path,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/other:refs/remotes/origin/other",
+        ],
+    )?;
+    s.commit_file("file", "modified", "modified")?;
+    sync_repo(&s)?;
+    assert_eq!(
+        git_rev_parse(&s.remote_path, "master")?,
+        git_rev_parse(&s.local_path, "origin/master")?
+    );
+    Ok(())
+}
+
+#[test]
+fn branch_and_tag_with_same_name_sync_independently() -> Result<()> {
+    let s = seeded()?;
+    run_git_command(&s.local_path, &["tag", "master"])?;
+    s.commit_file("file", "modified", "modified")?;
+    sync_repo(&s)?;
+    assert_eq!(
+        git_rev_parse(&s.remote_path, "master")?,
+        git_rev_parse(&s.local_path, "HEAD")?
+    );
+    Ok(())
+}
+
+#[test]
+fn clone_does_not_set_push_remote_on_unrelated_short_branch() -> Result<()> {
+    let s = seeded()?;
+    run_git_command(&s.local_path, &["push", "origin", "master:team/notes"])?;
+    run_git_command(
+        &s.remote_path,
+        &["symbolic-ref", "HEAD", "refs/heads/team/notes"],
+    )?;
+    let path = s.temp_dir.path().join("new-clone");
+    let out = cli(&s)
+        .arg(&path)
+        .env("GIT_SYNC_REPOSITORY", &s.remote_path)
+        .arg("sync")
+        .output()?;
+    assert!(out.status.success(), "{out:?}");
+    assert!(git2::Repository::open(&path)?
+        .config()?
+        .get_string("branch.notes.pushRemote")
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn unstaged_removal_is_a_local_change() -> Result<()> {
+    let s = seeded()?;
+    std::fs::remove_file(s.local_path.join("file"))?;
+    let sync = RepositorySynchronizer::new(&s.local_path, SyncConfig::default())?;
+    assert!(sync.has_local_changes()?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn fallback_history_keeps_changes_from_the_original_branch() -> Result<()> {
+    let (setup, mut sync) = conflicting_checkout()?;
+    std::fs::write(setup.local_path.join("pending"), "edit")?;
+    sync.sync_recorded(None)?;
+    let history = gitsync::sync::history::History::read(&setup.local_path)?;
+    assert!(history.entries[0].branch.starts_with("git-sync/"));
+    assert_eq!(history.entries[0].changes.added, 1);
+    Ok(())
+}

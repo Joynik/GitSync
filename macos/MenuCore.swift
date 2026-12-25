@@ -6,6 +6,37 @@ struct RepositoryStatus: Decodable, Equatable {
     let message: String?
     let notify: Bool
     let syncing: Bool?
+    let paused: Bool?
+    let last_success: Int64?
+    let recent: [SyncEntry]?
+}
+
+struct SyncEntry: Decodable, Equatable {
+    let time: Int64
+    let duration_ms: UInt64
+    let branch: String
+    let result: String
+    let incoming: Int
+    let outgoing: Int
+    let retry: Int
+    let changes: Changes
+
+    struct Changes: Decodable, Equatable {
+        let added: Int
+        let modified: Int
+        let deleted: Int
+    }
+}
+
+struct MenuRequest: Codable, Sendable {
+    enum Action: String, Codable, Sendable { case sync, pause, resume }
+    let action: Action
+    let path: String?
+
+    func send(to directory: URL) throws {
+        let name = String(DispatchTime.now().uptimeNanoseconds) + "-" + UUID().uuidString + ".json"
+        try JSONEncoder().encode(self).write(to: directory.appendingPathComponent(name), options: .atomic)
+    }
 }
 
 struct ServiceSnapshot: Decodable, Equatable {
@@ -79,7 +110,7 @@ struct NotificationHistory {
 enum ServiceCommand {
     // Run on a worker queue. A file avoids pipe backpressure and waiting
     // for inherited output descriptors after the command exits.
-    static func run(_ executable: URL, _ arguments: [String], timeout: TimeInterval = 30) -> String? {
+    static func run(_ executable: URL, _ arguments: [String], timeout: TimeInterval = 30, capture: Bool = false) -> String? {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent("GitSync.XXXXXX")
         var template = Array(path.path.utf8CString)
         let fd = mkstemp(&template)
@@ -103,12 +134,13 @@ enum ServiceCommand {
                 if finished.wait(timeout: .now() + 1) == .timedOut && process.isRunning {
                     kill(process.processIdentifier, SIGKILL)
                 }
-                return "Homebrew timed out. Check the service status before retrying."
+                return "Command timed out. Check the service status before retrying."
             }
-            guard process.terminationStatus != 0 else { return nil }
+            guard capture || process.terminationStatus != 0 else { return nil }
             try output.seek(toOffset: 0)
             let data = try output.read(upToCount: 8192) ?? Data()
-            return data.isEmpty ? "Homebrew exited with status \(process.terminationStatus)." : String(decoding: data, as: UTF8.self)
+            if capture && data.isEmpty && process.terminationStatus == 0 { return "No local changes." }
+            return data.isEmpty ? "Command exited with status \(process.terminationStatus)." : String(decoding: data, as: UTF8.self)
         } catch {
             return error.localizedDescription
         }
